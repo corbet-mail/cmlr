@@ -14,6 +14,7 @@ rather than enforced: at most one relay per message, and never a silent drop.
 Stdlib unittest, no pytest.
 """
 import asyncio
+import base64
 import ipaddress
 import os
 import sys
@@ -386,6 +387,171 @@ class ThreadingTest(RelayBodyTest):
         # Brevo documents that standard headers are not supported.
         body = self.body(bridge.send_brevo, REPLY)
         self.assertNotIn("headers", body)
+
+
+def calendar_mail(method=b"REPLY", ctype_method=True):
+    """A calendar mail shaped like the ones our mail server sends.
+
+    multipart/mixed[
+      multipart/related[
+        multipart/alternative[text/plain, text/html, text/calendar; method=...],
+        image/png (inline, Content-ID)],
+      application/ics event.ics (attachment)]
+    """
+    param = b"; method=" + method if ctype_method else b""
+    ics = b"BEGIN:VCALENDAR\r\nMETHOD:" + method + b"\r\nBEGIN:VEVENT\r\nUID:ev-1@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    return (
+        b"From: Alice <alice@example.org>\r\n"
+        b"To: Bob <bob@example.net>\r\n"
+        b"Subject: Accepted: planning\r\n"
+        b"Message-ID: <reply-3@example.org>\r\n"
+        b"MIME-Version: 1.0\r\n"
+        b'Content-Type: multipart/mixed; boundary="mixed"\r\n'
+        b"\r\n"
+        b"--mixed\r\n"
+        b'Content-Type: multipart/related; boundary="related"\r\n'
+        b"\r\n"
+        b"--related\r\n"
+        b'Content-Type: multipart/alternative; boundary="alt"\r\n'
+        b"\r\n"
+        b"--alt\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n"
+        b"\r\n"
+        b"Alice has accepted.\r\n"
+        b"--alt\r\n"
+        b"Content-Type: text/html; charset=utf-8\r\n"
+        b"\r\n"
+        b'<p><img src="cid:logo@example.org"> Alice has accepted.</p>\r\n'
+        b"--alt\r\n"
+        b"Content-Type: text/calendar; charset=utf-8" + param + b"\r\n"
+        b"Content-Transfer-Encoding: 7bit\r\n"
+        b"\r\n" + ics +
+        b"--alt--\r\n"
+        b"--related\r\n"
+        b"Content-Type: image/png\r\n"
+        b"Content-ID: <logo@example.org>\r\n"
+        b"Content-Disposition: inline\r\n"
+        b"Content-Transfer-Encoding: base64\r\n"
+        b"\r\n"
+        b"iVBORw0KGgo=\r\n"
+        b"--related--\r\n"
+        b"--mixed\r\n"
+        b'Content-Type: application/ics; name="event.ics"\r\n'
+        b'Content-Disposition: attachment; filename="event.ics"\r\n'
+        b"Content-Transfer-Encoding: base64\r\n"
+        b"\r\n" + base64.b64encode(ics) + b"\r\n"
+        b"--mixed--\r\n"
+    ), ics
+
+
+PNG_B64 = base64.b64encode(base64.b64decode(b"iVBORw0KGgo=")).decode()
+
+
+class CalendarTest(RelayBodyTest):
+    """A calendar answer or invitation must stay one for the recipient."""
+
+    def test_parse_finds_the_calendar_part_with_its_method(self):
+        raw, ics = calendar_mail()
+        m = bridge.parse_message(raw, FakeEnvelope(raw))
+        self.assertEqual(m["text"].strip(), "Alice has accepted.")
+        self.assertIn("cid:logo@example.org", m["html"])
+        self.assertEqual(len(m["calendar"]), 1)
+        cal = m["calendar"][0]
+        self.assertEqual(cal["content_type"], "text/calendar; charset=utf-8; method=REPLY")
+        self.assertEqual(cal["method"], "REPLY")
+        # The bytes as sent, CRLF included: iCalendar requires CRLF lines.
+        self.assertEqual(base64.b64decode(cal["content_b64"]), ics)
+
+    def test_parse_keeps_the_ics_attachment_and_the_inline_image_apart(self):
+        raw, _ = calendar_mail()
+        m = bridge.parse_message(raw, FakeEnvelope(raw))
+        self.assertEqual([(a["filename"], a["content_type"]) for a in m["attachments"]],
+                         [("event.ics", "application/ics")])
+        self.assertEqual(m["inlines"], [{
+            "filename": "logo@example.org",
+            "content_type": "image/png",
+            "content_id": "logo@example.org",
+            "content_b64": PNG_B64,
+        }])
+
+    def test_method_falls_back_to_the_icalendar_property(self):
+        raw, _ = calendar_mail(method=b"CANCEL", ctype_method=False)
+        m = bridge.parse_message(raw, FakeEnvelope(raw))
+        self.assertEqual(m["calendar"][0]["content_type"],
+                         "text/calendar; charset=utf-8; method=CANCEL")
+
+    def test_invitations_keep_their_method_too(self):
+        for method in (b"REQUEST", b"CANCEL", b"COUNTER"):
+            with self.subTest(method=method):
+                raw, _ = calendar_mail(method=method)
+                m = bridge.parse_message(raw, FakeEnvelope(raw))
+                self.assertTrue(m["calendar"][0]["content_type"].endswith("method=" + method.decode()))
+
+    def test_a_top_level_inline_calendar_part_is_not_an_attachment(self):
+        # Some clients put the calendar part beside the body instead of in the
+        # alternative; iter_attachments() would hand it over as a plain file.
+        raw = (
+            b"From: alice@example.org\r\nTo: bob@example.net\r\nSubject: invite\r\n"
+            b'MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="b"\r\n\r\n'
+            b"--b\r\nContent-Type: text/plain\r\n\r\nJoin us.\r\n"
+            b"--b\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\n"
+            b"BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nEND:VCALENDAR\r\n"
+            b"--b--\r\n"
+        )
+        m = bridge.parse_message(raw, FakeEnvelope(raw))
+        self.assertEqual(m["attachments"], [])
+        self.assertEqual(m["calendar"][0]["content_type"],
+                         "text/calendar; charset=utf-8; method=REQUEST")
+
+    def test_plain_mail_has_no_calendar_or_inline_parts(self):
+        m = bridge.parse_message(MESSAGE, FakeEnvelope(MESSAGE))
+        self.assertEqual((m["calendar"], m["inlines"]), ([], []))
+
+    def test_resend_sends_the_calendar_part_with_its_content_type(self):
+        raw, ics = calendar_mail()
+        body = self.body(bridge.send_resend, raw)
+        cal = [a for a in body["attachments"] if a.get("content_type", "").startswith("text/calendar")]
+        self.assertEqual(len(cal), 1)
+        self.assertEqual(cal[0]["content_type"], "text/calendar; charset=utf-8; method=REPLY")
+        self.assertEqual(base64.b64decode(cal[0]["content"]), ics)
+        inline = [a for a in body["attachments"] if "content_id" in a]
+        self.assertEqual([(a["content_id"], a["content_type"]) for a in inline],
+                         [("logo@example.org", "image/png")])
+        self.assertIn({"filename": "event.ics", "content": base64.b64encode(ics).decode()},
+                      body["attachments"])
+
+    def test_smtp2go_sends_the_calendar_mimetype_and_cid_inlines(self):
+        raw, _ = calendar_mail()
+        body = self.body(bridge.send_smtp2go, raw)
+        self.assertIn("text/calendar; charset=utf-8; method=REPLY",
+                      [a["mimetype"] for a in body["attachments"]])
+        self.assertIn("application/ics", [a["mimetype"] for a in body["attachments"]])
+        # SMTP2GO resolves cid:<filename>, so the file name is the Content-ID.
+        self.assertEqual(body["inlines"], [
+            {"filename": "logo@example.org", "fileblob": PNG_B64, "mimetype": "image/png"}])
+
+    def test_postmark_sends_the_calendar_part_inline(self):
+        raw, _ = calendar_mail(method=b"REQUEST")
+        body = self.body(bridge.send_postmark, raw)
+        cal = [a for a in body["Attachments"] if a["ContentType"].startswith("text/calendar")]
+        self.assertEqual(len(cal), 1)
+        self.assertEqual(cal[0]["ContentType"], "text/calendar; charset=utf-8; method=REQUEST")
+        self.assertEqual(cal[0]["Disposition"], "inline")
+        inline = [a for a in body["Attachments"] if "ContentID" in a]
+        self.assertEqual([a["ContentID"] for a in inline], ["cid:logo@example.org"])
+
+    def test_mailersend_sends_inline_images_but_cannot_carry_the_method(self):
+        raw, _ = calendar_mail()
+        body = self.body(bridge.send_mailersend, raw)
+        self.assertIn({"content": PNG_B64, "filename": "logo@example.org",
+                       "disposition": "inline", "id": "logo@example.org"}, body["attachments"])
+        self.assertEqual([a["filename"] for a in body["attachments"]
+                          if a["disposition"] == "attachment"], ["event.ics"])
+
+    def test_brevo_keeps_only_the_ics_attachment(self):
+        raw, _ = calendar_mail()
+        body = self.body(bridge.send_brevo, raw)
+        self.assertEqual([a["name"] for a in body["attachment"]], ["event.ics"])
 
 
 if __name__ == "__main__":

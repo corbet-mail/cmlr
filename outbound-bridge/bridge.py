@@ -163,6 +163,72 @@ def _msg_ids(value) -> list:
     return list(dict.fromkeys(_MSG_ID_RE.findall(str(value or ""))))
 
 
+_ICAL_METHOD_RE = re.compile(rb"^METHOD:([A-Za-z-]+)\r?$", re.M)
+
+
+def _calendar_and_inline_parts(msg, body_parts):
+    """Find the iMIP calendar parts and the cid-referenced inline parts.
+
+    A calendar part is a text/calendar leaf that is not an attachment, which
+    is where RFC 6047 puts the scheduling object (usually beside text/plain
+    and text/html in a multipart/alternative). Its content type is rebuilt
+    with the charset and the method, taking the method from the part's
+    parameter or, failing that, from the iCalendar METHOD property.
+
+    An inline part is any other leaf with a Content-ID that is not marked as
+    an attachment. Both are returned as relay-neutral dicts; "_part" is the
+    id() of the source part, for the caller to exclude it from attachments.
+    """
+    calendar, inlines = [], []
+    body_ids = {id(p) for p in body_parts}
+    for part in msg.walk():
+        if part.is_multipart() or id(part) in body_ids:
+            continue
+        if part.get_content_disposition() == "attachment":
+            continue
+        try:
+            payload = part.get_payload(decode=True) or b""
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("skipping unparseable inline part: %s", exc)
+            continue
+        ctype = part.get_content_type()
+        if ctype == "text/calendar":
+            method = (part.get_param("method") or "").strip()
+            if not method:
+                found = _ICAL_METHOD_RE.search(payload)
+                method = found.group(1).decode("ascii") if found else ""
+            # MIME counts the line break before the next boundary as part of
+            # the boundary, so the decoded object can lack the CRLF that
+            # RFC 5545 requires after its last line. Restore it.
+            if payload and not payload.endswith(b"\n"):
+                payload += b"\r\n"
+            full = f"text/calendar; charset={part.get_content_charset() or 'utf-8'}"
+            if method:
+                full += f"; method={method.upper()}"
+            calendar.append(
+                {
+                    "filename": part.get_filename() or "invite.ics",
+                    "content_type": full,
+                    "method": method.upper(),
+                    "content_b64": base64.b64encode(payload).decode("ascii"),
+                    "_part": id(part),
+                }
+            )
+            continue
+        cid = (part.get("Content-ID") or "").strip().strip("<>").strip()
+        if cid:
+            inlines.append(
+                {
+                    "filename": part.get_filename() or cid,
+                    "content_type": ctype,
+                    "content_id": cid,
+                    "content_b64": base64.b64encode(payload).decode("ascii"),
+                    "_part": id(part),
+                }
+            )
+    return calendar, inlines
+
+
 def parse_message(raw: bytes, envelope):
     """Parse the raw RFC822 message into a relay-neutral dict.
 
@@ -180,20 +246,32 @@ def parse_message(raw: bytes, envelope):
     text_body = None
     html_body = None
     attachments = []
+    body_parts = []
     try:
         body = msg.get_body(preferencelist=("plain",))
         if body is not None:
             text_body = body.get_content()
+            body_parts.append(body)
     except Exception:  # noqa: BLE001 - best effort
         pass
     try:
         body = msg.get_body(preferencelist=("html",))
         if body is not None:
             html_body = body.get_content()
+            body_parts.append(body)
     except Exception:  # noqa: BLE001
         pass
 
+    calendar, inlines = _calendar_and_inline_parts(msg, body_parts)
+    # Those parts travel in their own lists, so they never also become
+    # plain attachments (which would strip the calendar method).
+    taken = {id(p) for p in body_parts} | {c["_part"] for c in calendar + inlines}
+    for c in calendar + inlines:
+        del c["_part"]
+
     for part in msg.iter_attachments():
+        if id(part) in taken:
+            continue
         try:
             payload = part.get_content()
             if isinstance(payload, str):
@@ -222,6 +300,12 @@ def parse_message(raw: bytes, envelope):
         "text": text_body,
         "html": html_body,
         "attachments": attachments,
+        # iMIP: the text/calendar part(s) a calendar client acts on, with the
+        # method kept. A calendar answer or invitation without one is shown as
+        # an ordinary mail with a file attached.
+        "calendar": calendar,
+        # Parts the HTML body references by cid: (inline images).
+        "inlines": inlines,
         "message_id": (_msg_ids(msg.get("Message-ID")) or [""])[0],
         # Threading. Without these a reply leaves its conversation at the
         # recipient: every relay below passes them on in the way its API
@@ -265,6 +349,12 @@ async def send_brevo(client: httpx.AsyncClient, m: dict):
         body["textContent"] = m["text"]
     if m["reply_to"]:
         body["replyTo"] = {"email": m["reply_to"]["email"]}
+    # Calendar and inline parts: Brevo has no attachment content-type field
+    # (it derives the type from the file name, so the method parameter cannot
+    # be set) and no inline/cid support; its developer FAQ points to hosted
+    # image URLs instead. m["calendar"] and m["inlines"] are therefore not
+    # sent: a calendar answer or invitation through Brevo arrives as a plain
+    # mail carrying only the .ics attachment, if the sender attached one.
     if m["attachments"]:
         body["attachment"] = [
             {"name": a["filename"], "content": a["content_b64"]} for a in m["attachments"]
@@ -307,11 +397,19 @@ async def send_mailersend(client: httpx.AsyncClient, m: dict):
     refs = [r for r in m["references"] if _mailersend_id_ok(r)]
     if refs:
         body["references"] = refs
-    if m["attachments"]:
-        body["attachments"] = [
-            {"content": a["content_b64"], "filename": a["filename"], "disposition": "attachment"}
-            for a in m["attachments"]
-        ]
+    # Inline parts: disposition "inline" plus `id`, the Content-ID the HTML
+    # references. Calendar parts: MailerSend has no attachment content-type
+    # field (allowed types go by file extension), so the method parameter
+    # cannot be carried; m["calendar"] is not sent.
+    atts = [
+        {"content": a["content_b64"], "filename": a["filename"], "disposition": "attachment"}
+        for a in m["attachments"]
+    ] + [
+        {"content": i["content_b64"], "filename": i["filename"], "disposition": "inline", "id": i["content_id"]}
+        for i in m["inlines"]
+    ]
+    if atts:
+        body["attachments"] = atts
     r = await client.post(
         "https://api.mailersend.com/v1/email",
         headers={"Authorization": f"Bearer {MAILERSEND_API_KEY}"},
@@ -335,10 +433,25 @@ async def send_resend(client: httpx.AsyncClient, m: dict):
     headers = _threading_headers(m)
     if headers:
         body["headers"] = dict(headers)
-    if m["attachments"]:
-        body["attachments"] = [
-            {"filename": a["filename"], "content": a["content_b64"]} for a in m["attachments"]
-        ]
+    # Attachment `content_type` sets the part's type (calendar parts keep
+    # "text/calendar; ...; method=..."); `content_id` makes a part an inline
+    # image the HTML references by cid: (resend.com OpenAPI, Attachment).
+    atts = [{"filename": a["filename"], "content": a["content_b64"]} for a in m["attachments"]]
+    atts += [
+        {"filename": c["filename"], "content": c["content_b64"], "content_type": c["content_type"]}
+        for c in m["calendar"]
+    ]
+    atts += [
+        {
+            "filename": i["filename"],
+            "content": i["content_b64"],
+            "content_type": i["content_type"],
+            "content_id": i["content_id"],
+        }
+        for i in m["inlines"]
+    ]
+    if atts:
+        body["attachments"] = atts
     r = await client.post(
         "https://api.resend.com/emails",
         headers={"Authorization": f"Bearer {RESEND_API_KEY}"},
@@ -381,10 +494,22 @@ async def send_smtp2go(client: httpx.AsyncClient, m: dict):
     custom += [{"header": k, "value": v} for k, v in _threading_headers(m)]
     if custom:
         body["custom_headers"] = custom
-    if m["attachments"]:
-        body["attachments"] = [
-            {"filename": a["filename"], "fileblob": a["content_b64"], "mimetype": a["content_type"]}
-            for a in m["attachments"]
+    # Calendar parts go out as attachments whose `mimetype` carries the
+    # method. Inline parts go in `inlines`, which SMTP2GO references by
+    # cid:<filename>, so the Content-ID is used as the file name there.
+    atts = [
+        {"filename": a["filename"], "fileblob": a["content_b64"], "mimetype": a["content_type"]}
+        for a in m["attachments"]
+    ] + [
+        {"filename": c["filename"], "fileblob": c["content_b64"], "mimetype": c["content_type"]}
+        for c in m["calendar"]
+    ]
+    if atts:
+        body["attachments"] = atts
+    if m["inlines"]:
+        body["inlines"] = [
+            {"filename": i["content_id"], "fileblob": i["content_b64"], "mimetype": i["content_type"]}
+            for i in m["inlines"]
         ]
     # Connect to the synthesized IPv6 literal but keep SNI + Host = the real name.
     if ipv6:
@@ -435,11 +560,29 @@ async def send_postmark(client: httpx.AsyncClient, m: dict):
     headers += [{"Name": k, "Value": v} for k, v in _threading_headers(m)]
     if headers:
         body["Headers"] = headers
-    if m["attachments"]:
-        body["Attachments"] = [
-            {"Name": a["filename"], "Content": a["content_b64"], "ContentType": a["content_type"]}
-            for a in m["attachments"]
-        ]
+    # Calendar parts as Postmark's calendar-invite article sends them:
+    # ContentType "text/calendar; charset=utf-8; method=..." with Disposition
+    # "inline" (postmarkapp.com/support/article/1101). Inline images carry
+    # ContentID "cid:<id>", matching the HTML's cid: reference.
+    atts = [
+        {"Name": a["filename"], "Content": a["content_b64"], "ContentType": a["content_type"]}
+        for a in m["attachments"]
+    ]
+    atts += [
+        {"Name": c["filename"], "Content": c["content_b64"], "ContentType": c["content_type"], "Disposition": "inline"}
+        for c in m["calendar"]
+    ]
+    atts += [
+        {
+            "Name": i["filename"],
+            "Content": i["content_b64"],
+            "ContentType": i["content_type"],
+            "ContentID": f"cid:{i['content_id']}",
+        }
+        for i in m["inlines"]
+    ]
+    if atts:
+        body["Attachments"] = atts
     if ipv6:
         r = await client.post(
             f"https://[{ipv6}]/email",
