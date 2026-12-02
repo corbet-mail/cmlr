@@ -21,13 +21,34 @@
           fileset = ./${name};
         };
 
+      # The interpreter each bridge runs on: the inbound bridge is stdlib-only, the outbound bridge speaks HTTP to providers
+      # (httpx) and SMTP to the local mail server (aiosmtpd).
+      pythonOf =
+        pkgs: name:
+        if name == "outbound-bridge" then
+          pkgs.python3.withPackages (ps: [
+            ps.httpx
+            ps.aiosmtpd
+          ])
+        else
+          pkgs.python3;
+
+      # share/cmlr/<name>/bridge.py as before, and bin/cmlr-<name>: the same file with its interpreter fixed, so a deploying side
+      # (an image, a unit) runs the program by name and carries the interpreter it was tested with.
       mkPackage =
         pkgs: name:
-        pkgs.runCommand "cmlr-${name}" { } ''
-          mkdir -p $out/share/cmlr/${name} $out/share/licenses/cmlr
-          cp ${srcOf name}/bridge.py $out/share/cmlr/${name}/bridge.py
-          cp ${./LICENSE} $out/share/licenses/cmlr/LICENSE
-        '';
+        pkgs.runCommand "cmlr-${name}"
+          {
+            nativeBuildInputs = [ (pythonOf pkgs name) ];
+            meta.mainProgram = "cmlr-${name}";
+          }
+          ''
+            mkdir -p $out/share/cmlr/${name} $out/share/licenses/cmlr $out/bin
+            cp ${srcOf name}/bridge.py $out/share/cmlr/${name}/bridge.py
+            install -Dm755 ${srcOf name}/bridge.py $out/bin/cmlr-${name}
+            patchShebangs $out/bin
+            cp ${./LICENSE} $out/share/licenses/cmlr/LICENSE
+          '';
     in
     {
       packages = forAll (
