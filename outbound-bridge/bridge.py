@@ -290,6 +290,8 @@ async def send_resend(client: httpx.AsyncClient, m: dict):
 
 async def _nat64_aaaa(host: str) -> str:
     """Resolve host's IPv4 to a NAT64-synthesized IPv6 via a public DNS64 resolver."""
+    if not NAT64_RESOLVERS:
+        return ""  # dual-stack host (Frankfurt, MAIL-MOVE-20261023): connect to the real name, no NAT64 synthesis
     import dns.asyncresolver  # lazy: keeps the dep off bridge startup / the hot path
 
     res = dns.asyncresolver.Resolver(configure=False)
@@ -319,12 +321,19 @@ async def send_smtp2go(client: httpx.AsyncClient, m: dict):
             for a in m["attachments"]
         ]
     # Connect to the synthesized IPv6 literal but keep SNI + Host = the real name.
-    r = await client.post(
-        f"https://[{ipv6}]/v3/email/send",
-        headers={"X-Smtp2go-Api-Key": SMTP2GO_API_KEY, "Host": host, "Accept": "application/json"},
-        json=body,
-        extensions={"sni_hostname": host},
-    )
+    if ipv6:
+        r = await client.post(
+            f"https://[{ipv6}]/v3/email/send",
+            headers={"X-Smtp2go-Api-Key": SMTP2GO_API_KEY, "Host": host, "Accept": "application/json"},
+            json=body,
+            extensions={"sni_hostname": host},
+        )
+    else:
+        r = await client.post(
+            f"https://{host}/v3/email/send",
+            headers={"X-Smtp2go-Api-Key": SMTP2GO_API_KEY, "Accept": "application/json"},
+            json=body,
+        )
     try:
         ok = r.status_code == 200 and r.json().get("data", {}).get("succeeded", 0) >= 1
     except Exception:  # noqa: BLE001
@@ -355,17 +364,28 @@ async def send_postmark(client: httpx.AsyncClient, m: dict):
             {"Name": a["filename"], "Content": a["content_b64"], "ContentType": a["content_type"]}
             for a in m["attachments"]
         ]
-    r = await client.post(
-        f"https://[{ipv6}]/email",
-        headers={
-            "X-Postmark-Server-Token": POSTMARK_API_KEY,
-            "Host": host,
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-        },
-        json=body,
-        extensions={"sni_hostname": host},
-    )
+    if ipv6:
+        r = await client.post(
+            f"https://[{ipv6}]/email",
+            headers={
+                "X-Postmark-Server-Token": POSTMARK_API_KEY,
+                "Host": host,
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+            json=body,
+            extensions={"sni_hostname": host},
+        )
+    else:
+        r = await client.post(
+            f"https://{host}/email",
+            headers={
+                "X-Postmark-Server-Token": POSTMARK_API_KEY,
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+            json=body,
+        )
     try:
         ok = r.status_code == 200 and r.json().get("ErrorCode", -1) == 0
     except Exception:  # noqa: BLE001
