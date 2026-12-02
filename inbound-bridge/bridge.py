@@ -31,7 +31,7 @@ distinguishable HTTP status the caller can act on correctly.
 
 Stdlib only (http.server + smtplib), no third-party dependencies.
 """
-import logging, os, smtplib, socket, sys
+import logging, os, re, smtplib, socket, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LISTEN_HOST = os.environ.get("INBOUND_BRIDGE_HOST", "127.0.0.1")
@@ -58,7 +58,88 @@ ALLOWED_CLIENTS = {
     a.strip() for a in os.environ.get("INBOUND_BRIDGE_ALLOWED_CLIENTS", "").split(",") if a.strip()
 }
 
+# Pause switch (optional). When INBOUND_BRIDGE_PAUSE_FILE names a file, every delivery is answered HTTP 421
+# "paused" BEFORE any LMTP transaction is opened, and the caller (the Worker's spool) keeps the message and
+# retries. The file is read on every request, so a ConfigMap volume change takes effect without a restart.
+# Content "false" = running; "true" = paused; anything else, an empty file or a missing/unreadable file = paused
+# (fail closed: a typo must not hide a wanted pause, and a refused delivery is only a delay, never a loss).
+# Unset = the feature is off and the bridge behaves exactly as before.
+PAUSE_FILE = os.environ.get("INBOUND_BRIDGE_PAUSE_FILE", "").strip()
+
 LOG = logging.getLogger("inbound-bridge")
+
+
+def pause_state():
+    """Returns None when deliveries may proceed, else the reason string."""
+    if not PAUSE_FILE:
+        return None
+    try:
+        with open(PAUSE_FILE, encoding="utf-8", errors="replace") as f:
+            value = f.read(64).strip().lower()
+    except OSError as e:
+        return f"switch unreadable ({e.__class__.__name__})"
+    if value == "false":
+        return None
+    if value == "true":
+        return "paused"
+    return f"switch garbled ({value[:20]!r})"
+
+
+# Cloudflare Email Routing prepends one `Authentication-Results: mx.cloudflare.net;` header
+# (dkim/dmarc/spf as it verified them at the edge). The Worker never sees the client IP or HELO,
+# so this is the only sender-authentication signal behind the spooler. Anything the sender
+# supplied in the same header names is untrusted (Cloudflare's header is the topmost one), so
+# every Authentication-Results and any X-CF-Auth in the message is removed and exactly one
+# `X-CF-Auth: dkim=..; dmarc=..; spf=..` built from Cloudflare's own header is added on top.
+# Only an Authentication-Results header above the second Received, behind a first Received that
+# says `by cloudflare-email.net`, counts. Stalwart's spam rules score the result; no header, no score.
+_AUTH_METHOD = re.compile(r"\b(dkim|dmarc|spf)=(pass|fail|softfail|none|neutral|temperror|permerror)\b", re.I)
+_DMARC_POLICY = re.compile(r"policy\.dmarc=(none|quarantine|reject)\b", re.I)
+
+
+def tag_cloudflare_auth(raw):
+    sep = b"\r\n\r\n" if b"\r\n\r\n" in raw[:65536] else b"\n\n"
+    head, mid, body = raw.partition(sep)
+    nl = b"\r\n" if sep.startswith(b"\r") else b"\n"
+    lines = head.split(nl)
+    blocks, cur = [], []
+    for ln in lines:
+        if ln[:1] in (b" ", b"\t") and cur:
+            cur.append(ln)
+        else:
+            if cur:
+                blocks.append(cur)
+            cur = [ln]
+    if cur:
+        blocks.append(cur)
+    verdict, kept, edge_hop, received = None, [], False, 0
+    for b in blocks:
+        name = b[0].split(b":", 1)[0].strip().lower()
+        if name == b"received":
+            received += 1
+            edge_hop = edge_hop or (received == 1 and b"by cloudflare-email.net" in b" ".join(b))
+        if name == b"authentication-results":
+            text = b" ".join(x.strip() for x in b).decode("latin-1")
+            # Cloudflare's header sits above the second Received (its own hop is the first one).
+            if verdict is None and edge_hop and received == 1 and re.match(r"authentication-results:\s*mx\.cloudflare\.net\b", text, re.I):
+                verdict = text
+            continue
+        if name == b"x-cf-auth":
+            continue
+        kept.append(b)
+    out = []
+    if verdict is not None:
+        seen = {}
+        for m, r in _AUTH_METHOD.findall(verdict):
+            seen.setdefault(m.lower(), r.lower())
+        pol = _DMARC_POLICY.search(verdict)
+        parts = [f"{m}={seen[m]}" for m in ("dkim", "dmarc", "spf") if m in seen]
+        if pol and seen.get("dmarc") == "fail":
+            parts.append(f"policy={pol.group(1).lower()}")
+        if parts:
+            out.append(("X-CF-Auth: " + "; ".join(parts)).encode())
+    flat = [ln for b in kept for ln in b]
+    return nl.join(out + flat) + mid + body
 
 
 def deliver_one(mail_from, rcpt, raw):
@@ -99,12 +180,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass  # we log ourselves, with our own format and level
 
-    def _reply(self, code, msg):
+    def _reply(self, code, msg, close=False):
         b = (msg + "\n").encode()
         try:
             self.send_response(code)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(b)))
+            if close:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(b)
         except (BrokenPipeError, ConnectionResetError) as e:
@@ -138,6 +221,14 @@ class Handler(BaseHTTPRequestHandler):
         if SECRET and self.headers.get("Authorization", "") != f"Bearer {SECRET}":
             LOG.warning("auth fail from %s", self.client_address)
             return self._reply(401, "unauthorized")
+        pause = pause_state()
+        if pause is not None:
+            # Before the body is read and before LMTP: nothing is consumed or delivered. Close the connection
+            # so the unread body cannot be parsed as the next request on a keep-alive socket.
+            LOG.warning("paused: refused delivery from=%s rcpt=%s (%s)",
+                        (self.headers.get("X-Mail-From") or "").strip(), (self.headers.get("X-Rcpt-To") or "").strip(), pause)
+            self.close_connection = True
+            return self._reply(421, "paused", close=True)
         mail_from = (self.headers.get("X-Mail-From") or "").strip().strip("<>")
         rcpts = [r.strip().strip("<>") for r in (self.headers.get("X-Rcpt-To") or "").split(",") if r.strip()]
         if not rcpts:
@@ -148,7 +239,7 @@ class Handler(BaseHTTPRequestHandler):
             n = 0
         if n <= 0 or n > MAX_SIZE:
             return self._reply(400, f"bad content length {n}")
-        raw = self.rfile.read(n)
+        raw = tag_cloudflare_auth(self.rfile.read(n))
 
         results, ok_any, tempfail_any = {}, False, False
         for r in rcpts:

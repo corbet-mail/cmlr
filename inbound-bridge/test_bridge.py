@@ -8,8 +8,11 @@ retrying. Nothing about that shows up in a log you would notice.
 
 Stdlib only, matching the bridge itself — no pytest, no mock library.
 """
+import http.client
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -140,6 +143,7 @@ class HttpBehaviourTest(unittest.TestCase):
         FakeLMTP.script = {}
         bridge.SECRET = "test-secret"
         bridge.ALLOWED_CLIENTS = set()
+        bridge.PAUSE_FILE = ""
 
     def post(self, rcpts="r@example.com", body=b"raw message", token="test-secret"):
         req = urllib.request.Request(
@@ -224,6 +228,158 @@ class HttpBehaviourTest(unittest.TestCase):
             self.assertEqual(self.post(), 421)
         finally:
             bridge.deliver_one = real_deliver
+
+
+class PauseSwitchTest(unittest.TestCase):
+    """INBOUND_BRIDGE_PAUSE_FILE: while paused, every delivery is answered 421 before any LMTP
+    transaction opens, so the caller keeps the message and retries. Anything but an explicit
+    "false" pauses: a missing, unreadable, empty or garbled switch must never deliver."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._real = bridge.smtplib.LMTP
+        bridge.smtplib.LMTP = FakeLMTP
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), bridge.Handler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        bridge.smtplib.LMTP = cls._real
+        bridge.PAUSE_FILE = ""
+
+    def setUp(self):
+        FakeLMTP.instances = []
+        FakeLMTP.script = {}
+        bridge.SECRET = "test-secret"
+        bridge.ALLOWED_CLIENTS = set()
+        self.dir = tempfile.mkdtemp()
+        self.switch = os.path.join(self.dir, "paused")
+        bridge.PAUSE_FILE = self.switch
+
+    def tearDown(self):
+        bridge.PAUSE_FILE = ""
+        shutil.rmtree(self.dir)
+
+    def set_switch(self, value):
+        with open(self.switch, "w") as f:
+            f.write(value)
+
+    def post(self, rcpts="r@example.com", token="test-secret", body=b"Subject: hi\r\n\r\nbody\r\n"):
+        """Returns (status, body, Connection header)."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            headers = {"X-Mail-From": "s@example.com", "X-Rcpt-To": rcpts}
+            if token is not None:
+                headers["Authorization"] = f"Bearer {token}"
+            conn.request("POST", "/", body=body, headers=headers)
+            r = conn.getresponse()
+            return r.status, r.read(), r.getheader("Connection")
+        finally:
+            conn.close()
+
+    def assert_paused(self, rcpts="r@example.com"):
+        FakeLMTP.instances = []
+        status, body, connection = self.post(rcpts=rcpts)
+        self.assertEqual(status, 421)
+        self.assertEqual(body, b"paused\n")
+        self.assertEqual(connection, "close", "the unread body must not be parsed as a next request")
+        self.assertEqual(FakeLMTP.instances, [], "a paused bridge must not open any LMTP transaction")
+
+    def test_paused_true_refuses_every_delivery(self):
+        self.set_switch("true\n")
+        self.assert_paused()
+        self.assert_paused(rcpts="a@example.com, b@example.com")
+
+    def test_switch_is_case_and_whitespace_tolerant(self):
+        self.set_switch("  TRUE \n")
+        self.assert_paused()
+        self.set_switch(" False\n")
+        self.assertEqual(self.post()[0], 200)
+
+    def test_paused_false_delivers(self):
+        self.set_switch("false\n")
+        status, _, _ = self.post(rcpts="a@example.com, b@example.com")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(FakeLMTP.instances), 2)
+
+    def test_switch_is_read_on_every_request(self):
+        # A ConfigMap volume update must take effect without a restart.
+        self.set_switch("false")
+        self.assertEqual(self.post()[0], 200)
+        self.set_switch("true")
+        self.assert_paused()
+        self.set_switch("false")
+        self.assertEqual(self.post()[0], 200)
+
+    def test_missing_switch_fails_closed(self):
+        self.assertFalse(os.path.exists(self.switch))
+        self.assert_paused()
+
+    def test_unreadable_switch_fails_closed(self):
+        # A directory in the file's place: open() raises an OSError whoever runs the suite.
+        os.mkdir(self.switch)
+        self.assertIsNotNone(bridge.pause_state())
+        self.assert_paused()
+
+    def test_empty_or_garbled_switch_fails_closed(self):
+        for value in ("", "\n", "flase", "0", "no", "paused=false"):
+            with self.subTest(value=value):
+                self.set_switch(value)
+                self.assert_paused()
+
+    def test_unset_switch_is_the_old_behaviour(self):
+        bridge.PAUSE_FILE = ""
+        self.assertIsNone(bridge.pause_state())
+        self.assertEqual(self.post()[0], 200)
+
+    def test_authentication_comes_before_the_pause(self):
+        # A paused bridge must not tell an unauthenticated caller anything but 401.
+        # No body: a 401 keeps the connection open, and an unread body would be parsed as a next request.
+        self.set_switch("true")
+        self.assertEqual(self.post(token="wrong", body=b"")[0], 401)
+        self.assertEqual(self.post(token=None, body=b"")[0], 401)
+
+
+class CloudflareAuthTagTest(unittest.TestCase):
+    """tag_cloudflare_auth: Cloudflare's own Authentication-Results becomes exactly one X-CF-Auth
+    header on top; every Authentication-Results and X-CF-Auth the sender supplied is dropped."""
+
+    EDGE = (b"Received: from mail.example.org by cloudflare-email.net (unknown) id x1\r\n"
+            b"Authentication-Results: mx.cloudflare.net;\r\n"
+            b"\tdkim=pass header.d=example.org; dmarc=fail policy.dmarc=reject header.from=example.org;\r\n"
+            b"\tspf=softfail smtp.mailfrom=example.org\r\n")
+
+    def headers(self, raw):
+        return raw.partition(b"\r\n\r\n")[0].split(b"\r\n")
+
+    def test_edge_verdict_becomes_one_header_on_top(self):
+        raw = self.EDGE + b"Received: from a by b\r\nSubject: hi\r\n\r\nbody\r\n"
+        out = bridge.tag_cloudflare_auth(raw)
+        lines = self.headers(out)
+        self.assertEqual(lines[0], b"X-CF-Auth: dkim=pass; dmarc=fail; spf=softfail; policy=reject")
+        self.assertFalse(any(l.lower().startswith(b"authentication-results") for l in lines))
+        self.assertTrue(out.endswith(b"\r\n\r\nbody\r\n"))
+
+    def test_sender_supplied_headers_are_dropped_and_never_trusted(self):
+        forged = (b"X-CF-Auth: dkim=pass; dmarc=pass; spf=pass\r\n"
+                  b"Authentication-Results: mx.cloudflare.net; dkim=pass; dmarc=pass; spf=pass\r\n"
+                  b"Subject: hi\r\n\r\nbody\r\n")
+        out = bridge.tag_cloudflare_auth(forged)
+        lines = self.headers(out)
+        self.assertEqual(lines, [b"Subject: hi"], "no edge hop: nothing is trusted, nothing is added")
+
+    def test_verdict_below_the_second_received_does_not_count(self):
+        raw = (b"Received: from x by cloudflare-email.net\r\nReceived: from y by z\r\n"
+               b"Authentication-Results: mx.cloudflare.net; dkim=pass; dmarc=pass; spf=pass\r\n"
+               b"Subject: hi\r\n\r\nbody\r\n")
+        self.assertFalse(any(l.startswith(b"X-CF-Auth") for l in self.headers(bridge.tag_cloudflare_auth(raw))))
+
+    def test_message_without_headers_passes_unchanged(self):
+        self.assertEqual(bridge.tag_cloudflare_auth(b"raw message"), b"raw message")
 
 
 class FailClosedTest(unittest.TestCase):
