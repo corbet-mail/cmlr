@@ -11,9 +11,13 @@ Stdlib only, matching the bridge itself — no pytest, no mock library.
 import http.client
 import os
 import shutil
+import signal
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -395,6 +399,48 @@ class FailClosedTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 1)
         finally:
             bridge.SECRET, bridge.ALLOW_UNAUTHENTICATED = secret, allow
+
+
+class SigtermTest(unittest.TestCase):
+    """A container runtime stops the program with SIGTERM. The inbound bridge must exit 0 within seconds, without a wrapper
+    that installs a handler for it."""
+
+    def test_sigterm_ends_the_program_cleanly(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        env = dict(os.environ)
+        env.update({
+            "INBOUND_BRIDGE_HOST": "127.0.0.1",
+            "INBOUND_BRIDGE_PORT": str(port),
+            "INBOUND_BRIDGE_SECRET": "fictional-secret",
+        })
+        env.pop("INBOUND_BRIDGE_PAUSE_FILE", None)
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "bridge.py")],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            # Ready once the listener accepts a connection; the handler is installed before the listener opens.
+            deadline = time.monotonic() + 15
+            while True:
+                self.assertIsNone(proc.poll(), "the program exited before it listened")
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        self.fail("the program never listened")
+                    time.sleep(0.05)
+            proc.send_signal(signal.SIGTERM)
+            code = proc.wait(timeout=5)
+            stderr = proc.stderr.read().decode(errors="replace")
+            self.assertEqual(code, 0, f"SIGTERM must end the program with exit 0; stderr: {stderr}")
+            self.assertNotIn("Traceback", stderr)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stderr.close()
 
 
 if __name__ == "__main__":

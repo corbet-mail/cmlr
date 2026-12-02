@@ -17,7 +17,11 @@ import asyncio
 import base64
 import ipaddress
 import os
+import signal
+import socket
+import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -552,6 +556,51 @@ class CalendarTest(RelayBodyTest):
         raw, _ = calendar_mail()
         body = self.body(bridge.send_brevo, raw)
         self.assertEqual([a["name"] for a in body["attachment"]], ["event.ics"])
+
+
+class SigtermTest(unittest.TestCase):
+    """A container runtime stops the program with SIGTERM. The outbound bridge must exit 0 within seconds, without a wrapper
+    that installs a handler for it."""
+
+    def test_sigterm_ends_the_program_cleanly(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        env = dict(os.environ)
+        for key in ("BREVO_API_KEY", "MAILERSEND_API_KEY", "SMTP2GO_API_KEY", "POSTMARK_API_KEY", "BRIDGE_RELAY_CHAIN"):
+            env.pop(key, None)
+        # One fictional key so the program starts; nothing is sent, no message ever arrives.
+        env.update({
+            "BRIDGE_HOST": "127.0.0.1",
+            "BRIDGE_PORT": str(port),
+            "RESEND_API_KEY": "fictional-key",
+            "BRIDGE_MS_ROUTING_ENABLE": "false",
+        })
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "bridge.py")],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            # Ready once the listener accepts a connection; the handler is installed before the listener opens.
+            deadline = time.monotonic() + 15
+            while True:
+                self.assertIsNone(proc.poll(), "the program exited before it listened")
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        self.fail("the program never listened")
+                    time.sleep(0.05)
+            proc.send_signal(signal.SIGTERM)
+            code = proc.wait(timeout=5)
+            stderr = proc.stderr.read().decode(errors="replace")
+            self.assertEqual(code, 0, f"SIGTERM must end the program with exit 0; stderr: {stderr}")
+            self.assertNotIn("Traceback", stderr)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stderr.close()
 
 
 if __name__ == "__main__":

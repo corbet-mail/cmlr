@@ -49,6 +49,7 @@ import email
 import logging
 import os
 import re
+import signal
 import sys
 from email import policy
 from email.utils import getaddresses, parseaddr
@@ -841,6 +842,9 @@ def main():
         port=LISTEN_PORT,
         data_size_limit=MAX_MESSAGE_SIZE,
     )
+    # SIGTERM (what a container runtime or service manager sends to stop) ends the program the way Ctrl-C does: the
+    # controller stops and the process exits 0, so it can run as /bin/cmlr-outbound-bridge without a wrapper.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     controller.start()
     try:
         # Python 3.14: asyncio.get_event_loop() no longer creates a loop in
@@ -852,7 +856,7 @@ def main():
         # asyncio's loop machinery at all.
         threading.Event().wait()
     except KeyboardInterrupt:
-        pass
+        LOG.info("stopping")
     finally:
         controller.stop()
 

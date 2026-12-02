@@ -31,7 +31,7 @@ distinguishable HTTP status the caller can act on correctly.
 
 Stdlib only (http.server + smtplib), no third-party dependencies.
 """
-import logging, os, re, smtplib, socket, sys
+import logging, os, re, signal, smtplib, socket, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LISTEN_HOST = os.environ.get("INBOUND_BRIDGE_HOST", "127.0.0.1")
@@ -289,7 +289,16 @@ def main():
         "inbound-bridge on %s:%d -> LMTP %s:%d (max %d bytes)",
         LISTEN_HOST, LISTEN_PORT, LMTP_HOST, LMTP_PORT, MAX_SIZE,
     )
-    ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler).serve_forever()
+    # SIGTERM (what a container runtime or service manager sends to stop) ends the program the way Ctrl-C does: the
+    # listener closes and the process exits 0, so it can run as /bin/cmlr-inbound-bridge without a wrapper.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        LOG.info("stopping")
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":
