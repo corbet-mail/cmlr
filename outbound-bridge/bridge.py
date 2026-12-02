@@ -152,6 +152,17 @@ def _addrs(value):
     return out
 
 
+# A msg-id as RFC 5322 writes it: one token in angle brackets. In-Reply-To
+# and References are lists of these; anything between them (comments,
+# folding whitespace, stray words some clients add) is dropped.
+_MSG_ID_RE = re.compile(r"<[^<>\s]+>")
+
+
+def _msg_ids(value) -> list:
+    """Return the msg-ids in a header value, in order, without duplicates."""
+    return list(dict.fromkeys(_MSG_ID_RE.findall(str(value or ""))))
+
+
 def parse_message(raw: bytes, envelope):
     """Parse the raw RFC822 message into a relay-neutral dict.
 
@@ -211,14 +222,38 @@ def parse_message(raw: bytes, envelope):
         "text": text_body,
         "html": html_body,
         "attachments": attachments,
-        "message_id": msg.get("Message-ID", ""),
+        "message_id": (_msg_ids(msg.get("Message-ID")) or [""])[0],
+        # Threading. Without these a reply leaves its conversation at the
+        # recipient: every relay below passes them on in the way its API
+        # documents (or says why it cannot).
+        "in_reply_to": (_msg_ids(msg.get("In-Reply-To")) or [""])[0],
+        "references": _msg_ids(msg.get("References")),
     }
 
 
 # --------------------------------------------------------------------------
 # Per-relay senders (each returns (ok: bool, detail: str))
 # --------------------------------------------------------------------------
+def _threading_headers(m: dict) -> list:
+    """[(name, value)] for In-Reply-To and References, only those present.
+
+    The original Message-ID is not among them: most providers set their own
+    and document no way to override it; send_postmark() is the exception.
+    """
+    out = []
+    if m["in_reply_to"]:
+        out.append(("In-Reply-To", m["in_reply_to"]))
+    if m["references"]:
+        out.append(("References", " ".join(m["references"])))
+    return out
+
+
 async def send_brevo(client: httpx.AsyncClient, m: dict):
+    # Threading: Brevo's `headers` field takes "custom email headers
+    # (non-standard headers)" and states "Standard email headers are not
+    # supported" (developers.brevo.com/reference/send-transac-email), so
+    # In-Reply-To and References are not passed here. A reply sent through
+    # Brevo leaves its thread at the recipient.
     body = {
         "sender": {"email": m["from_email"], "name": m["from_name"] or m["from_email"]},
         "to": [{"email": r} for r in m["rcpts"]],
@@ -242,6 +277,15 @@ async def send_brevo(client: httpx.AsyncClient, m: dict):
     return (r.status_code in (200, 201), f"brevo {r.status_code}: {r.text[:200]}")
 
 
+# MailerSend's documented characters for in_reply_to / references items:
+# "alphanumeric and _ . @ = < > ( ~ ! # $ % ^ & * + ) - [ ]", at most 998.
+_MAILERSEND_ID_RE = re.compile(r"[A-Za-z0-9_.@=<>(~!#$%^&*+)\-\[\]]{1,998}")
+
+
+def _mailersend_id_ok(msg_id: str) -> bool:
+    return bool(msg_id) and _MAILERSEND_ID_RE.fullmatch(msg_id) is not None
+
+
 async def send_mailersend(client: httpx.AsyncClient, m: dict):
     body = {
         "from": {"email": m["from_email"], "name": m["from_name"] or m["from_email"]},
@@ -254,6 +298,15 @@ async def send_mailersend(client: httpx.AsyncClient, m: dict):
         body["html"] = m["html"]
     if m["reply_to"]:
         body["reply_to"] = {"email": m["reply_to"]["email"]}
+    # Threading: dedicated `in_reply_to` (string) and `references` (string[])
+    # fields, not custom headers (developers.mailersend.com/api/v1/email.html).
+    # Their documented character set is narrower than RFC 5322; an id outside
+    # it is left out rather than having the whole send refused.
+    if _mailersend_id_ok(m["in_reply_to"]):
+        body["in_reply_to"] = m["in_reply_to"]
+    refs = [r for r in m["references"] if _mailersend_id_ok(r)]
+    if refs:
+        body["references"] = refs
     if m["attachments"]:
         body["attachments"] = [
             {"content": a["content_b64"], "filename": a["filename"], "disposition": "attachment"}
@@ -276,6 +329,12 @@ async def send_resend(client: httpx.AsyncClient, m: dict):
         body["html"] = m["html"]
     if m["reply_to"]:
         body["reply_to"] = m["reply_to"]["email"]
+    # Threading: free-form `headers` object; Resend's own reply guide sets
+    # In-Reply-To and a space-separated References this way
+    # (resend.com/docs/dashboard/receiving/reply-to-emails).
+    headers = _threading_headers(m)
+    if headers:
+        body["headers"] = dict(headers)
     if m["attachments"]:
         body["attachments"] = [
             {"filename": a["filename"], "content": a["content_b64"]} for a in m["attachments"]
@@ -313,8 +372,15 @@ async def send_smtp2go(client: httpx.AsyncClient, m: dict):
         body["text_body"] = m["text"]
     if m["html"]:
         body["html_body"] = m["html"]
+    # custom_headers takes any header except Content-Type,
+    # Content-Transfer-Encoding and MIME-Version
+    # (developers.smtp2go.com/reference/send-standard-email).
+    custom = []
     if m["reply_to"]:
-        body["custom_headers"] = [{"header": "Reply-To", "value": m["reply_to"]["email"]}]
+        custom.append({"header": "Reply-To", "value": m["reply_to"]["email"]})
+    custom += [{"header": k, "value": v} for k, v in _threading_headers(m)]
+    if custom:
+        body["custom_headers"] = custom
     if m["attachments"]:
         body["attachments"] = [
             {"filename": a["filename"], "fileblob": a["content_b64"], "mimetype": a["content_type"]}
@@ -359,6 +425,16 @@ async def send_postmark(client: httpx.AsyncClient, m: dict):
         body["HtmlBody"] = m["html"]
     if m["reply_to"]:
         body["ReplyTo"] = m["reply_to"]["email"]
+    # Headers is a Name/Value list. Postmark documents passing our own
+    # Message-ID this way (postmarkapp.com/developer/user-guide/
+    # send-email-with-api/send-a-single-email), so the message keeps the id
+    # our mail server filed it under and replies to it thread on our side too.
+    headers = []
+    if m["message_id"]:
+        headers.append({"Name": "Message-ID", "Value": m["message_id"]})
+    headers += [{"Name": k, "Value": v} for k, v in _threading_headers(m)]
+    if headers:
+        body["Headers"] = headers
     if m["attachments"]:
         body["Attachments"] = [
             {"Name": a["filename"], "Content": a["content_b64"], "ContentType": a["content_type"]}

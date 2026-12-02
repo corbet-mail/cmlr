@@ -262,5 +262,131 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(m["rcpts"], ["a@example.net", "b@example.net"])
 
 
+class FakeResponse:
+    status_code = 200
+    text = "{}"
+
+    def __init__(self, payload):
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+# What each provider answers on success, as far as the senders check it.
+_OK_PAYLOADS = {
+    "api.smtp2go.com": {"data": {"succeeded": 1}},
+    "api.postmarkapp.com": {"ErrorCode": 0},
+}
+
+
+class RecordingClient:
+    """Stands in for httpx.AsyncClient: records each POST, answers success."""
+
+    def __init__(self):
+        self.posts = []
+
+    async def post(self, url, headers=None, json=None, extensions=None):
+        self.posts.append({"url": url, "json": json})
+        for host, payload in _OK_PAYLOADS.items():
+            if host in url:
+                return FakeResponse(payload)
+        return FakeResponse({})
+
+
+class RelayBodyTest(unittest.TestCase):
+    """Run one relay sender against a parsed message; return its JSON body."""
+
+    def setUp(self):
+        # Dual-stack: no NAT64 lookups, the senders post to the real names.
+        self._nat64 = bridge.NAT64_RESOLVERS
+        bridge.NAT64_RESOLVERS = []
+
+    def tearDown(self):
+        bridge.NAT64_RESOLVERS = self._nat64
+
+    def body(self, sender, raw, rcpts=None):
+        m = bridge.parse_message(raw, FakeEnvelope(raw, rcpt_tos=rcpts))
+        client = RecordingClient()
+        ok, detail = asyncio.run(sender(client, m))
+        self.assertTrue(ok, detail)
+        self.assertEqual(len(client.posts), 1)
+        return client.posts[0]["json"]
+
+
+REPLY = (
+    b"From: Alice <alice@example.org>\r\n"
+    b"To: Bob <bob@example.net>\r\n"
+    b"Subject: Re: planning\r\n"
+    b"Message-ID: <reply-2@example.org>\r\n"
+    b"In-Reply-To: <msg-1@example.net>\r\n"
+    b"References: <msg-0@example.net>\r\n"
+    b" <msg-1@example.net>\r\n"
+    b"\r\n"
+    b"Sounds good.\r\n"
+)
+
+REFS = "<msg-0@example.net> <msg-1@example.net>"
+
+
+class ThreadingTest(RelayBodyTest):
+    """A reply must stay in its conversation at the recipient."""
+
+    def test_parse_keeps_the_threading_headers(self):
+        m = bridge.parse_message(REPLY, FakeEnvelope(REPLY))
+        self.assertEqual(m["message_id"], "<reply-2@example.org>")
+        self.assertEqual(m["in_reply_to"], "<msg-1@example.net>")
+        # Folded References unfold into the ordered id list.
+        self.assertEqual(m["references"], ["<msg-0@example.net>", "<msg-1@example.net>"])
+
+    def test_a_new_message_has_no_threading(self):
+        m = bridge.parse_message(MESSAGE, FakeEnvelope(MESSAGE))
+        self.assertEqual((m["in_reply_to"], m["references"]), ("", []))
+        for name, sender in bridge.RELAY_REGISTRY.items():
+            with self.subTest(relay=name):
+                body = self.body(sender[0], MESSAGE)
+                text = repr(body)
+                self.assertNotIn("In-Reply-To", text)
+                self.assertNotIn("in_reply_to", text)
+                self.assertNotIn("References", text)
+
+    def test_resend_passes_headers(self):
+        body = self.body(bridge.send_resend, REPLY)
+        self.assertEqual(body["headers"], {"In-Reply-To": "<msg-1@example.net>", "References": REFS})
+
+    def test_mailersend_uses_its_dedicated_fields(self):
+        body = self.body(bridge.send_mailersend, REPLY)
+        self.assertEqual(body["in_reply_to"], "<msg-1@example.net>")
+        self.assertEqual(body["references"], ["<msg-0@example.net>", "<msg-1@example.net>"])
+        self.assertNotIn("headers", body)  # custom headers are a paid-plan feature there
+
+    def test_mailersend_leaves_out_ids_outside_its_character_set(self):
+        raw = REPLY.replace(b"<msg-0@example.net>", b"<a/b@example.net>")
+        body = self.body(bridge.send_mailersend, raw)
+        self.assertEqual(body["references"], ["<msg-1@example.net>"])
+
+    def test_smtp2go_passes_custom_headers_next_to_reply_to(self):
+        raw = REPLY.replace(b"Subject:", b"Reply-To: team@example.org\r\nSubject:")
+        body = self.body(bridge.send_smtp2go, raw)
+        self.assertEqual(body["custom_headers"], [
+            {"header": "Reply-To", "value": "team@example.org"},
+            {"header": "In-Reply-To", "value": "<msg-1@example.net>"},
+            {"header": "References", "value": REFS},
+        ])
+
+    def test_postmark_passes_headers_and_keeps_our_message_id(self):
+        body = self.body(bridge.send_postmark, REPLY)
+        self.assertEqual(body["Headers"], [
+            {"Name": "Message-ID", "Value": "<reply-2@example.org>"},
+            {"Name": "In-Reply-To", "Value": "<msg-1@example.net>"},
+            {"Name": "References", "Value": REFS},
+        ])
+
+    def test_brevo_sends_no_standard_headers(self):
+        # Brevo documents that standard headers are not supported.
+        body = self.body(bridge.send_brevo, REPLY)
+        self.assertNotIn("headers", body)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
