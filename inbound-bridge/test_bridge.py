@@ -150,10 +150,10 @@ class HttpBehaviourTest(unittest.TestCase):
         bridge.ALLOWED_CLIENTS = set()
         bridge.PAUSE_FILE = ""
 
-    def post(self, rcpts="r@example.com", body=b"raw message", token="test-secret"):
+    def post(self, rcpts="r@example.com", body=b"raw message", token="test-secret", mail_from="s@example.com"):
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/", data=body, method="POST")
-        req.add_header("X-Mail-From", "s@example.com")
+        req.add_header("X-Mail-From", mail_from)
         req.add_header("X-Rcpt-To", rcpts)
         if token is not None:
             req.add_header("Authorization", f"Bearer {token}")
@@ -220,6 +220,30 @@ class HttpBehaviourTest(unittest.TestCase):
         finally:
             bridge.MAX_SIZE = original
 
+    # Logs ship off the box, so an outcome line may carry an address's domain but
+    # never its local part -- on delivery, tempfail and refusal alike. The
+    # `results` map is keyed by recipient, so it is logged redacted too; the
+    # HTTP reply keeps the full map (the caller is not a log).
+    def assert_log_redacts(self, status, level):
+        with self.assertLogs("inbound-bridge", level) as cm:
+            self.assertEqual(
+                self.post(rcpts="secret.person@example.org",
+                          mail_from="secret.person@example.org"), status)
+        output = "\n".join(cm.output)
+        self.assertNotIn("secret.person", output)
+        self.assertIn("example.org", output)
+
+    def test_delivered_log_hides_the_local_part_shows_the_domain(self):
+        self.assert_log_redacts(200, "INFO")
+
+    def test_tempfail_log_hides_the_local_part_shows_the_domain(self):
+        FakeLMTP.script = {"data": (450, b"later")}
+        self.assert_log_redacts(421, "WARNING")
+
+    def test_refusal_log_hides_the_local_part_shows_the_domain(self):
+        FakeLMTP.script = {"data": (550, b"never")}
+        self.assert_log_redacts(550, "WARNING")
+
     def test_delivery_exception_is_temporary_never_a_drop(self):
         # No message is ever silently dropped. An unexpected exception must
         # surface as retryable, not as success and not as a refusal.
@@ -273,11 +297,11 @@ class PauseSwitchTest(unittest.TestCase):
         with open(self.switch, "w") as f:
             f.write(value)
 
-    def post(self, rcpts="r@example.com", token="test-secret", body=b"Subject: hi\r\n\r\nbody\r\n"):
+    def post(self, rcpts="r@example.com", token="test-secret", body=b"Subject: hi\r\n\r\nbody\r\n", mail_from="s@example.com"):
         """Returns (status, body, Connection header)."""
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         try:
-            headers = {"X-Mail-From": "s@example.com", "X-Rcpt-To": rcpts}
+            headers = {"X-Mail-From": mail_from, "X-Rcpt-To": rcpts}
             if token is not None:
                 headers["Authorization"] = f"Bearer {token}"
             conn.request("POST", "/", body=body, headers=headers)
@@ -340,6 +364,18 @@ class PauseSwitchTest(unittest.TestCase):
         bridge.PAUSE_FILE = ""
         self.assertIsNone(bridge.pause_state())
         self.assertEqual(self.post()[0], 200)
+
+    def test_paused_log_hides_the_local_part_shows_the_domain(self):
+        # The paused path logs before the headers are even parsed into
+        # mail_from/rcpts, so it redacts the raw header values.
+        self.set_switch("true")
+        with self.assertLogs("inbound-bridge", "WARNING") as cm:
+            status, _, _ = self.post(rcpts="secret.person@example.org",
+                                     mail_from="secret.person@example.org")
+        self.assertEqual(status, 421)
+        output = "\n".join(cm.output)
+        self.assertNotIn("secret.person", output)
+        self.assertIn("example.org", output)
 
     def test_authentication_comes_before_the_pause(self):
         # A paused bridge must not tell an unauthenticated caller anything but 401.
@@ -580,6 +616,41 @@ class FailClosedTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 1)
         finally:
             bridge.SECRET, bridge.ALLOW_UNAUTHENTICATED = secret, allow
+
+
+class RedactTest(unittest.TestCase):
+    """redact()/redact_list(): an address becomes its (lowercased) domain, and
+    nothing without "@" becomes "?". The local part must never survive."""
+
+    def test_domain_is_lowercased_and_the_local_part_dropped(self):
+        self.assertEqual(bridge.redact("Secret.Person@Example.ORG"), "example.org")
+        self.assertEqual(bridge.redact("Alice <secret.person@example.org>"), "example.org")
+        self.assertEqual(bridge.redact("a@b@Example.com"), "example.com")
+
+    def test_no_at_sign_is_question_mark(self):
+        for addr in ("", None, "not-an-address", "  "):
+            with self.subTest(addr=addr):
+                self.assertEqual(bridge.redact(addr), "?")
+
+    def test_list_is_a_count_and_sorted_unique_domains(self):
+        self.assertEqual(
+            bridge.redact_list(["a@Example.org", "b@example.net", "c@EXAMPLE.org"]),
+            "n=3 domains=example.net,example.org")
+        self.assertEqual(bridge.redact_list([]), "n=0 domains=")
+
+    def test_embedded_addresses_in_free_text_are_redacted(self):
+        # "{" is an atext character, so the match absorbs it; what matters is
+        # that the local part is gone and the domain remains.
+        redacted = bridge._redact_text("{'secret.person@example.org': '550 no such user'}")
+        self.assertNotIn("secret.person", redacted)
+        self.assertIn("example.org", redacted)
+
+
+    def test_a_non_ascii_local_part_goes_whole(self):
+        redacted = bridge._redact_text("550 5.1.1 <jörg.müller@example.org>: no such user")
+        self.assertNotIn("jö", redacted)
+        self.assertNotIn("müller", redacted)
+        self.assertIn("example.org", redacted)
 
 
 class SigtermTest(unittest.TestCase):

@@ -59,6 +59,42 @@ from aiosmtpd.controller import Controller
 
 LOG = logging.getLogger("mail-bridge")
 
+
+# Envelope addresses are personal data (who mailed whom) and logs ship off this
+# box, so a log line may carry only an address's domain -- never its local part,
+# and never a hash of it (a hash would still identify that part across logs).
+# redact() is the one conversion every log line below goes through;
+# redact_list() summarises a recipient list as a count and its domains;
+# _redact_text() applies the same rule to an address embedded in free text a
+# provider sent back (a relay reply can echo the recipient it refused).
+def redact(addr):
+    """The domain of one envelope address, lowercased, or "?" if it has none."""
+    text = str(addr or "").strip()
+    if "<" in text and ">" in text:
+        text = text[text.index("<") + 1 : text.index(">", text.index("<"))].strip()
+    if "@" not in text:
+        return "?"
+    match = re.match(r"[a-z0-9.-]+", text.rsplit("@", 1)[-1].strip().lower())
+    domain = match.group(0).rstrip(".") if match else ""
+    return domain or "?"
+
+
+def redact_list(addrs):
+    """`n=<count> domains=<sorted unique domains>` for a list of addresses."""
+    addrs = list(addrs or [])
+    domains = sorted({redact(a) for a in addrs})
+    return f"n={len(addrs)} domains={','.join(domains)}"
+
+
+# The local part is anything up to whitespace or a delimiter, so a non-ASCII local part (jörg@...) goes whole.
+_EMAIL_RE = re.compile(r'[^\s<>()\[\]{},;:"@]+@[A-Za-z0-9.-]+')
+
+
+def _redact_text(text):
+    """Replace any address embedded in free text by its domain, for logging only."""
+    return _EMAIL_RE.sub(lambda m: redact(m.group(0)), str(text))
+
+
 # Loopback by default, deliberately. A previous, unpublished version of
 # this exact script defaulted this to 0.0.0.0 -- meaning an operator who
 # simply forgot to set BRIDGE_HOST got an open relay by default rather
@@ -807,12 +843,12 @@ class BridgeHandler:
                 except Exception as exc:  # noqa: BLE001
                     ok, detail = False, f"{name} exception: {exc}"
                 if ok:
-                    LOG.info("delivered via %s: %s -> %s", name, m["from_email"], m["rcpts"])
+                    LOG.info("delivered via %s: %s -> %s", name, redact(m["from_email"]), redact_list(m["rcpts"]))
                     return f"250 2.0.0 accepted via {name}"
-                LOG.warning("relay %s failed: %s", name, detail)
+                LOG.warning("relay %s failed: %s", name, _redact_text(detail))
                 last = detail
         # All relays failed -> 4xx so the calling MTA keeps it queued and retries.
-        LOG.error("all relays failed; deferring. last=%s", last)
+        LOG.error("all relays failed; deferring. last=%s", _redact_text(last))
         return "451 4.4.0 all relays failed, will retry"
 
 

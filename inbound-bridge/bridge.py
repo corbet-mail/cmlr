@@ -80,6 +80,41 @@ BACK_RETRY_DELAYS = (2, 10)  # seconds before the 2nd and 3rd attempt of one sig
 LOG = logging.getLogger("inbound-bridge")
 
 
+# Envelope addresses are personal data (who mailed whom) and logs ship off this
+# box, so a log line may carry only an address's domain -- never its local part,
+# and never a hash of it (a hash would still identify that part across logs).
+# redact() is the one conversion every log line below goes through;
+# redact_list() summarises a recipient list as a count and its domains;
+# _redact_text() applies the same rule to an address embedded in free text a
+# server sent back (LMTP replies commonly echo the recipient they refuse).
+def redact(addr):
+    """The domain of one envelope address, lowercased, or "?" if it has none."""
+    text = str(addr or "").strip()
+    if "<" in text and ">" in text:
+        text = text[text.index("<") + 1 : text.index(">", text.index("<"))].strip()
+    if "@" not in text:
+        return "?"
+    match = re.match(r"[a-z0-9.-]+", text.rsplit("@", 1)[-1].strip().lower())
+    domain = match.group(0).rstrip(".") if match else ""
+    return domain or "?"
+
+
+def redact_list(addrs):
+    """`n=<count> domains=<sorted unique domains>` for a list of addresses."""
+    addrs = list(addrs or [])
+    domains = sorted({redact(a) for a in addrs})
+    return f"n={len(addrs)} domains={','.join(domains)}"
+
+
+# The local part is anything up to whitespace or a delimiter, so a non-ASCII local part (jörg@...) goes whole.
+_EMAIL_RE = re.compile(r'[^\s<>()\[\]{},;:"@]+@[A-Za-z0-9.-]+')
+
+
+def _redact_text(text):
+    """Replace any address embedded in free text by its domain, for logging only."""
+    return _EMAIL_RE.sub(lambda m: redact(m.group(0)), str(text))
+
+
 def pause_state():
     """Returns None when deliveries may proceed, else the reason string."""
     if not PAUSE_FILE:
@@ -309,8 +344,10 @@ class Handler(BaseHTTPRequestHandler):
         if pause is not None:
             # Before the body is read and before LMTP: nothing is consumed or delivered. Close the connection
             # so the unread body cannot be parsed as the next request on a keep-alive socket.
-            LOG.warning("paused: refused delivery from=%s rcpt=%s (%s)",
-                        (self.headers.get("X-Mail-From") or "").strip(), (self.headers.get("X-Rcpt-To") or "").strip(), pause)
+            LOG.warning("paused: refused delivery from=%s %s (%s)",
+                        redact((self.headers.get("X-Mail-From") or "").strip()),
+                        redact_list([(r.strip().strip("<>")) for r in (self.headers.get("X-Rcpt-To") or "").split(",") if r.strip()]),
+                        pause)
             self.close_connection = True
             return self._reply(421, "paused", close=True)
         mail_from = (self.headers.get("X-Mail-From") or "").strip().strip("<>")
@@ -335,12 +372,15 @@ class Handler(BaseHTTPRequestHandler):
             ok_any = ok_any or ok
             tempfail_any = tempfail_any or (tempfail and not ok)
         if ok_any:
-            LOG.info("delivered from=%s rcpts=%s %s", mail_from, rcpts, results)
+            LOG.info("delivered from=%s %s %s", redact(mail_from), redact_list(rcpts),
+                     _redact_text(results))
             return self._reply(200, f"delivered {results}")
         if tempfail_any:
-            LOG.warning("tempfail from=%s %s", mail_from, results)
+            LOG.warning("tempfail from=%s %s %s", redact(mail_from), redact_list(rcpts),
+                        _redact_text(results))
             return self._reply(421, f"temp failure {results}")
-        LOG.warning("refused from=%s %s", mail_from, results)
+        LOG.warning("refused from=%s %s %s", redact(mail_from), redact_list(rcpts),
+                    _redact_text(results))
         return self._reply(550, f"refused {results}")
 
 

@@ -232,6 +232,105 @@ class DeliveryTest(unittest.TestCase):
             bridge.ALLOWED_CLIENT_NETS = original
 
 
+SECRET_MESSAGE = (
+    b"From: Secret Person <secret.person@example.org>\r\n"
+    b"To: Recipient <secret.person@example.net>\r\n"
+    b"Subject: test\r\n"
+    b"\r\n"
+    b"body\r\n"
+)
+
+
+def secret_envelope():
+    return FakeEnvelope(SECRET_MESSAGE, mail_from="secret.person@example.org",
+                        rcpt_tos=["secret.person@example.net"])
+
+
+class LogRedactionTest(unittest.TestCase):
+    """Logs ship off the box, so a delivery/failure line may carry an address's
+    domain but never its local part -- delivery, relay failure and the
+    all-relays-failed deferral alike (a relay's reply can echo the address)."""
+
+    def _handler(self, chain):
+        h = bridge.BridgeHandler.__new__(bridge.BridgeHandler)
+        h.chain = chain
+        h.ms_routing_enabled = False
+        h.ms_routing_name = None
+        h.ms_routing_fn = None
+        return h
+
+    def _assert_redacted(self, output, *domains):
+        self.assertNotIn("secret.person", output)
+        for domain in domains:
+            self.assertIn(domain, output)
+
+    def test_delivered_log_hides_the_local_part_shows_the_domains(self):
+        async def ok(client, m):
+            return True, "accepted"
+
+        with self.assertLogs("mail-bridge", "INFO") as cm:
+            reply = asyncio.run(self._handler([("first", ok)]).handle_DATA(
+                None, FakeSession(), secret_envelope()))
+        self.assertTrue(reply.startswith("250"), reply)
+        self._assert_redacted("\n".join(cm.output), "example.org", "example.net")
+
+    def test_relay_failure_log_hides_the_local_part_shows_the_domain(self):
+        async def refuses(client, m):
+            return False, "550 rejected for secret.person@example.org"
+
+        async def ok(client, m):
+            return True, "accepted"
+
+        with self.assertLogs("mail-bridge", "WARNING") as cm:
+            reply = asyncio.run(self._handler([("first", refuses), ("second", ok)]).handle_DATA(
+                None, FakeSession(), secret_envelope()))
+        self.assertTrue(reply.startswith("250"), reply)
+        # The relay-failure line carries only the domain its own detail named.
+        self._assert_redacted("\n".join(cm.output), "example.org")
+
+    def test_all_relays_failed_log_hides_the_local_part_shows_the_domain(self):
+        async def refuses(client, m):
+            return False, "550 rejected for secret.person@example.org"
+
+        with self.assertLogs("mail-bridge", "WARNING") as cm:
+            reply = asyncio.run(self._handler([("first", refuses)]).handle_DATA(
+                None, FakeSession(), secret_envelope()))
+        self.assertTrue(reply.startswith("451"), reply)
+        self._assert_redacted("\n".join(cm.output), "example.org")
+
+
+class RedactTest(unittest.TestCase):
+    """redact()/redact_list(): an address becomes its (lowercased) domain, and
+    nothing without "@" becomes "?". The local part must never survive."""
+
+    def test_domain_is_lowercased_and_the_local_part_dropped(self):
+        self.assertEqual(bridge.redact("Secret.Person@Example.ORG"), "example.org")
+        self.assertEqual(bridge.redact("Alice <secret.person@example.org>"), "example.org")
+        self.assertEqual(bridge.redact("a@b@Example.com"), "example.com")
+
+    def test_no_at_sign_is_question_mark(self):
+        for addr in ("", None, "not-an-address", "  "):
+            with self.subTest(addr=addr):
+                self.assertEqual(bridge.redact(addr), "?")
+
+    def test_list_is_a_count_and_sorted_unique_domains(self):
+        self.assertEqual(
+            bridge.redact_list(["a@Example.org", "b@example.net", "c@EXAMPLE.org"]),
+            "n=3 domains=example.net,example.org")
+        self.assertEqual(bridge.redact_list([]), "n=0 domains=")
+
+    def test_embedded_addresses_in_free_text_are_redacted(self):
+        self.assertEqual(
+            bridge._redact_text("550 rejected for secret.person@example.org"),
+            "550 rejected for example.org")
+
+    def test_a_non_ascii_local_part_goes_whole(self):
+        redacted = bridge._redact_text("550 5.1.1 <jörg.müller@example.org>: no such user")
+        self.assertNotIn("jö", redacted)
+        self.assertNotIn("müller", redacted)
+        self.assertIn("example.org", redacted)
+
+
 class ParseTest(unittest.TestCase):
     def test_addresses_are_extracted_with_names(self):
         self.assertEqual(
