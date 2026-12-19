@@ -355,9 +355,11 @@ class BackSignalTest(unittest.TestCase):
 
     class Recorder(http.server.BaseHTTPRequestHandler):
         calls = []
+        agents = []
         status = 202
 
         def do_POST(self):
+            type(self).agents.append(self.headers.get("User-Agent"))
             type(self).calls.append((self.path, self.headers.get("Authorization"), self.rfile.read(int(self.headers.get("Content-Length", "0")))))
             self.send_response(type(self).status)
             self.send_header("Content-Length", "0")
@@ -368,6 +370,7 @@ class BackSignalTest(unittest.TestCase):
 
     def setUp(self):
         self.Recorder.calls = []
+        self.Recorder.agents = []
         self.Recorder.status = 202
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.Recorder)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -392,6 +395,11 @@ class BackSignalTest(unittest.TestCase):
     def test_the_signal_is_a_post_with_the_shared_secret_as_the_bearer(self):
         self.assertTrue(bridge.announce_back("test"))
         self.assertEqual(self.Recorder.calls, [("/back", "Bearer test-secret", b"")])
+
+    def test_the_signal_names_its_client(self):
+        # Cloudflare refuses the default Python-urllib client name with 403 before the Worker sees the call.
+        self.assertTrue(bridge.announce_back("test"))
+        self.assertEqual(self.Recorder.agents, ["cmlr-inbound-bridge"])
 
     def test_unset_url_sends_nothing(self):
         bridge.BACK_URL = ""

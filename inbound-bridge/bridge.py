@@ -104,7 +104,8 @@ def announce_back(reason):
         LOG.warning("back signal (%s) not sent: needs INBOUND_BRIDGE_SECRET and an http(s) INBOUND_BRIDGE_BACK_URL", reason)
         return False
     for attempt in range(len(BACK_RETRY_DELAYS) + 1):
-        request = urllib.request.Request(BACK_URL, data=b"", method="POST", headers={"Authorization": f"Bearer {SECRET}"})
+        # Cloudflare answers 403 to the default Python-urllib client name before the Worker sees the request (seen live 2026-12-19).
+        request = urllib.request.Request(BACK_URL, data=b"", method="POST", headers={"Authorization": f"Bearer {SECRET}", "User-Agent": "cmlr-inbound-bridge"})
         try:
             with urllib.request.urlopen(request, timeout=BACK_TIMEOUT) as response:
                 response.read(256)
