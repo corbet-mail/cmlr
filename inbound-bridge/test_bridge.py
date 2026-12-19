@@ -9,6 +9,7 @@ retrying. Nothing about that shows up in a log you would notice.
 Stdlib only, matching the bridge itself — no pytest, no mock library.
 """
 import http.client
+import http.server
 import os
 import shutil
 import signal
@@ -346,6 +347,178 @@ class PauseSwitchTest(unittest.TestCase):
         self.set_switch("true")
         self.assertEqual(self.post(token="wrong", body=b"")[0], 401)
         self.assertEqual(self.post(token=None, body=b"")[0], 401)
+
+
+class BackSignalTest(unittest.TestCase):
+    """INBOUND_BRIDGE_BACK_URL: the bridge tells the Worker "the destination is back" when it starts (not paused) and when
+    the pause switch turns off, so held mail is offered at once instead of at its backoff slots."""
+
+    class Recorder(http.server.BaseHTTPRequestHandler):
+        calls = []
+        status = 202
+
+        def do_POST(self):
+            type(self).calls.append((self.path, self.headers.get("Authorization"), self.rfile.read(int(self.headers.get("Content-Length", "0")))))
+            self.send_response(type(self).status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    def setUp(self):
+        self.Recorder.calls = []
+        self.Recorder.status = 202
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.Recorder)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.saved = (bridge.BACK_URL, bridge.SECRET, bridge.PAUSE_FILE, bridge.BACK_RETRY_DELAYS)
+        bridge.BACK_URL = f"http://127.0.0.1:{self.server.server_address[1]}/back"
+        bridge.SECRET = "test-secret"
+        bridge.BACK_RETRY_DELAYS = (0.05, 0.05)
+        self.dir = tempfile.mkdtemp()
+        self.switch = os.path.join(self.dir, "paused")
+        bridge.PAUSE_FILE = self.switch
+
+    def tearDown(self):
+        bridge.BACK_URL, bridge.SECRET, bridge.PAUSE_FILE, bridge.BACK_RETRY_DELAYS = self.saved
+        self.server.shutdown()
+        self.server.server_close()
+        shutil.rmtree(self.dir)
+
+    def write(self, value):
+        with open(self.switch, "w") as f:
+            f.write(value)
+
+    def test_the_signal_is_a_post_with_the_shared_secret_as_the_bearer(self):
+        self.assertTrue(bridge.announce_back("test"))
+        self.assertEqual(self.Recorder.calls, [("/back", "Bearer test-secret", b"")])
+
+    def test_unset_url_sends_nothing(self):
+        bridge.BACK_URL = ""
+        self.assertFalse(bridge.announce_back("test"))
+        self.assertEqual(self.Recorder.calls, [])
+
+    def test_no_secret_or_a_non_http_url_sends_nothing(self):
+        bridge.SECRET = ""
+        self.assertFalse(bridge.announce_back("test"))
+        bridge.SECRET = "test-secret"
+        bridge.BACK_URL = "file:///etc/passwd"
+        self.assertFalse(bridge.announce_back("test"))
+        self.assertEqual(self.Recorder.calls, [])
+
+    def test_a_refusal_is_retried_a_bounded_number_of_times_and_never_raises(self):
+        self.Recorder.status = 401
+        self.assertFalse(bridge.announce_back("test"))
+        self.assertEqual(len(self.Recorder.calls), 3)
+
+    def test_an_unreachable_worker_never_raises(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.assertFalse(bridge.announce_back("test"))
+
+    def test_turning_the_pause_switch_off_signals_once_and_turning_it_on_does_not(self):
+        self.write("true\n")
+        signalled = threading.Event()
+        thread = bridge.watch_pause_switch(signalled.set)
+        self.assertIsNotNone(thread)
+        self.write("true\n")
+        self.assertFalse(signalled.wait(0.3), "paused stays paused: no signal")
+        self.write("false\n")
+        self.assertTrue(signalled.wait(5), "paused -> running signals")
+        signalled.clear()
+        self.write("true\n")
+        self.assertFalse(signalled.wait(0.3), "running -> paused is not a signal")
+
+    def test_a_garbled_switch_is_paused_and_does_not_signal(self):
+        self.write("false\n")
+        signalled = threading.Event()
+        bridge.watch_pause_switch(signalled.set)
+        self.write("fasle\n")
+        self.assertFalse(signalled.wait(0.3))
+        self.write("false\n")
+        self.assertTrue(signalled.wait(5), "garbled (paused) -> running signals")
+
+    def test_a_configmap_style_link_swap_signals(self):
+        # kubelet replaces the `..data` link atomically; the switch is a link through it.
+        os.mkdir(os.path.join(self.dir, "v1"))
+        os.mkdir(os.path.join(self.dir, "v2"))
+        for version, value in (("v1", "true"), ("v2", "false")):
+            with open(os.path.join(self.dir, version, "paused"), "w") as f:
+                f.write(value)
+        os.symlink("v1", os.path.join(self.dir, "..data"))
+        os.symlink(os.path.join("..data", "paused"), self.switch)
+        signalled = threading.Event()
+        bridge.watch_pause_switch(signalled.set)
+        os.symlink("v2", os.path.join(self.dir, "..data_tmp"))
+        os.replace(os.path.join(self.dir, "..data_tmp"), os.path.join(self.dir, "..data"))
+        self.assertTrue(signalled.wait(5))
+
+    def test_no_pause_file_means_no_watcher(self):
+        bridge.PAUSE_FILE = ""
+        self.assertIsNone(bridge.watch_pause_switch(lambda: None))
+
+    def test_a_missing_directory_leaves_the_watcher_off_without_raising(self):
+        bridge.PAUSE_FILE = os.path.join(self.dir, "gone", "paused")
+        self.assertIsNone(bridge.watch_pause_switch(lambda: None))
+
+
+class StartSignalTest(unittest.TestCase):
+    """The running program signals once on start, unless it starts paused (then the switch turning off signals)."""
+
+    def run_program(self, switch_value):
+        calls, ready = [], threading.Event()
+
+        class Recorder(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                calls.append(self.headers.get("Authorization"))
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                ready.set()
+
+            def log_message(self, *a):
+                pass
+
+        recorder = ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
+        threading.Thread(target=recorder.serve_forever, daemon=True).start()
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        directory = tempfile.mkdtemp()
+        switch = os.path.join(directory, "paused")
+        if switch_value is not None:
+            with open(switch, "w") as f:
+                f.write(switch_value)
+        env = dict(os.environ)
+        env.update({
+            "INBOUND_BRIDGE_HOST": "127.0.0.1", "INBOUND_BRIDGE_PORT": str(port),
+            "INBOUND_BRIDGE_SECRET": "fictional-secret",
+            "INBOUND_BRIDGE_BACK_URL": f"http://127.0.0.1:{recorder.server_address[1]}/back",
+        })
+        if switch_value is not None:
+            env["INBOUND_BRIDGE_PAUSE_FILE"] = switch
+        else:
+            env.pop("INBOUND_BRIDGE_PAUSE_FILE", None)
+        proc = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "bridge.py")],
+                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (proc.poll() is None and (proc.kill(), proc.wait()), shutil.rmtree(directory),
+                                 recorder.shutdown(), recorder.server_close()))
+        return proc, calls, ready, switch
+
+    def test_start_signals_with_the_shared_secret(self):
+        proc, calls, ready, _ = self.run_program(None)
+        self.assertTrue(ready.wait(15), "no signal on start")
+        self.assertEqual(calls, ["Bearer fictional-secret"])
+
+    def test_start_while_running_signals_and_while_paused_waits_for_the_switch(self):
+        proc, calls, ready, _ = self.run_program("false\n")
+        self.assertTrue(ready.wait(15))
+        proc, calls, ready, switch = self.run_program("true\n")
+        self.assertFalse(ready.wait(1.5), "a paused start must not signal")
+        with open(switch, "w") as f:
+            f.write("false\n")
+        self.assertTrue(ready.wait(15), "the switch turning off signals")
+        self.assertEqual(calls, ["Bearer fictional-secret"])
 
 
 class CloudflareAuthTagTest(unittest.TestCase):

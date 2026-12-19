@@ -31,7 +31,7 @@ distinguishable HTTP status the caller can act on correctly.
 
 Stdlib only (http.server + smtplib), no third-party dependencies.
 """
-import logging, os, re, signal, smtplib, socket, sys
+import ctypes, logging, os, re, signal, smtplib, socket, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LISTEN_HOST = os.environ.get("INBOUND_BRIDGE_HOST", "127.0.0.1")
@@ -66,6 +66,17 @@ ALLOWED_CLIENTS = {
 # Unset = the feature is off and the bridge behaves exactly as before.
 PAUSE_FILE = os.environ.get("INBOUND_BRIDGE_PAUSE_FILE", "").strip()
 
+# "The destination is back" signal (optional). INBOUND_BRIDGE_BACK_URL is the Worker's `POST /back` endpoint
+# (the Worker spools mail while this bridge refuses it and retries on a backoff). The bridge calls it, with
+# the shared secret as the bearer, on the two events that clear a hold: it STARTS (not paused), and the pause
+# switch turns from paused to running. The Worker then offers its held mail now instead of at its backoff
+# slots. Event driven: the pause switch is watched with inotify (no polling); where inotify is unavailable the
+# watcher stays off and the Worker's own backoff covers it. Unset = the feature is off. Best effort: a failed
+# call changes nothing but when held mail is retried.
+BACK_URL = os.environ.get("INBOUND_BRIDGE_BACK_URL", "").strip()
+BACK_TIMEOUT = 10
+BACK_RETRY_DELAYS = (2, 10)  # seconds before the 2nd and 3rd attempt of one signal
+
 LOG = logging.getLogger("inbound-bridge")
 
 
@@ -83,6 +94,78 @@ def pause_state():
     if value == "true":
         return "paused"
     return f"switch garbled ({value[:20]!r})"
+
+
+def announce_back(reason):
+    """POSTs the "destination is back" signal; returns True when the Worker acknowledged it. Never raises."""
+    if not BACK_URL:
+        return False
+    if not SECRET or not BACK_URL.lower().startswith(("http://", "https://")):
+        LOG.warning("back signal (%s) not sent: needs INBOUND_BRIDGE_SECRET and an http(s) INBOUND_BRIDGE_BACK_URL", reason)
+        return False
+    for attempt in range(len(BACK_RETRY_DELAYS) + 1):
+        request = urllib.request.Request(BACK_URL, data=b"", method="POST", headers={"Authorization": f"Bearer {SECRET}"})
+        try:
+            with urllib.request.urlopen(request, timeout=BACK_TIMEOUT) as response:
+                response.read(256)
+                LOG.info("back signal sent (%s): HTTP %s", reason, response.status)
+                return True
+        except Exception as e:  # noqa: BLE001
+            LOG.warning("back signal failed (%s, attempt %d): %s", reason, attempt + 1, e)
+        if attempt < len(BACK_RETRY_DELAYS):
+            time.sleep(BACK_RETRY_DELAYS[attempt])
+    return False
+
+
+def announce_back_async(reason):
+    """The signal on its own thread, so neither the listener nor the watcher waits for the network."""
+    thread = threading.Thread(target=announce_back, args=(reason,), name="announce-back", daemon=True)
+    thread.start()
+    return thread
+
+
+_IN_MODIFY, _IN_ATTRIB, _IN_CLOSE_WRITE, _IN_MOVED_TO, _IN_CREATE, _IN_DELETE = 0x2, 0x4, 0x8, 0x80, 0x100, 0x200
+_PAUSE_EVENTS = _IN_MODIFY | _IN_ATTRIB | _IN_CLOSE_WRITE | _IN_MOVED_TO | _IN_CREATE | _IN_DELETE
+
+
+def watch_pause_switch(on_running):
+    """Calls on_running() each time the pause switch turns from paused to running. Event driven: an inotify watch on
+    the switch's directory (a ConfigMap volume swaps its `..data` link in that directory, an edited file changes in
+    it), re-reading the switch on every event. Returns the watcher thread, or None when there is no switch or no
+    inotify (the caller's backoff then stands)."""
+    if not PAUSE_FILE:
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fd = libc.inotify_init1(os.O_CLOEXEC)
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        directory = os.path.dirname(os.path.abspath(PAUSE_FILE)) or "."
+        if libc.inotify_add_watch(fd, os.fsencode(directory), _PAUSE_EVENTS) < 0:
+            os.close(fd)
+            raise OSError(ctypes.get_errno(), f"inotify_add_watch {directory}")
+    except (OSError, AttributeError) as e:
+        LOG.warning("pause switch not watched (%s): the Worker's own backoff will find the bridge running again", e)
+        return None
+    paused = pause_state() is not None
+
+    def run():
+        nonlocal paused
+        while True:
+            try:
+                if not os.read(fd, 4096):
+                    return
+            except OSError:
+                return
+            now_paused = pause_state() is not None
+            if paused and not now_paused:
+                LOG.info("pause switch turned off")
+                on_running()
+            paused = now_paused
+
+    thread = threading.Thread(target=run, name="pause-watch", daemon=True)
+    thread.start()
+    return thread
 
 
 # Cloudflare Email Routing prepends one `Authentication-Results: mx.cloudflare.net;` header
@@ -293,6 +376,11 @@ def main():
     # listener closes and the process exits 0, so it can run as /bin/cmlr-inbound-bridge without a wrapper.
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
+    if BACK_URL:
+        # Listening already (the socket is bound): anything the Worker sends at once waits in the accept queue.
+        watch_pause_switch(lambda: announce_back_async("pause switch off"))
+        if pause_state() is None:
+            announce_back_async("start")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
