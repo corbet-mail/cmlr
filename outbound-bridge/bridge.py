@@ -266,11 +266,44 @@ def _calendar_and_inline_parts(msg, body_parts):
     return calendar, inlines
 
 
+def _header_addresses(msg, header) -> set:
+    """The addresses written in every `header` field of the message, casefolded. A field that cannot be parsed
+    names nobody, so its recipients stay hidden."""
+    found = set()
+    try:
+        for value in msg.get_all(header, []):
+            found.update(a.addr_spec.casefold() for a in value.addresses)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("unreadable %s header: %s", header, exc.__class__.__name__)
+    return found
+
+
+def _visibility(msg, rcpts, sender):
+    """Split the envelope recipients into what a provider is told as to, cc and bcc. Only an address the message
+    itself shows in To or Cc may be shown; every other one is a hidden (Bcc) recipient."""
+    in_to = _header_addresses(msg, "To")
+    in_cc = _header_addresses(msg, "Cc")
+    to = [r for r in rcpts if r.casefold() in in_to]
+    cc = [r for r in rcpts if r.casefold() in in_cc and r.casefold() not in in_to]
+    bcc = [r for r in rcpts if r.casefold() not in in_to | in_cc]
+    if not to and cc:
+        # Every provider wants a to; these addresses are visible anyway.
+        to, cc = cc, []
+    elif not to:
+        if len(bcc) == 1:
+            return bcc, [], []
+        if bcc:
+            # Several hidden recipients must not see each other: the mail is addressed to its sender.
+            to, bcc = [sender], [r for r in bcc if r.casefold() != sender.casefold()]
+    return to, cc, bcc
+
+
 def parse_message(raw: bytes, envelope):
     """Parse the raw RFC822 message into a relay-neutral dict.
 
     Recipients come from the SMTP ENVELOPE (authoritative — includes Bcc), not
-    from the To header. Sender, subject and bodies come from the message.
+    from the To header; the To and Cc headers only decide which of them are
+    shown. Sender, subject and bodies come from the message.
     """
     msg = email.message_from_bytes(raw, policy=policy.default)
 
@@ -327,11 +360,18 @@ def parse_message(raw: bytes, envelope):
         # Fallback so the relay never rejects an empty body.
         text_body = msg.get_content() if not msg.is_multipart() else "(no text body)"
 
+    rcpts = list(dict.fromkeys(envelope.rcpt_tos))
+    to, cc, bcc = _visibility(msg, rcpts, from_email)
+
     return {
         "from_email": from_email,
         "from_name": from_name or "",
         # Deliver to the envelope recipients (authoritative).
-        "rcpts": list(dict.fromkeys(envelope.rcpt_tos)),
+        "rcpts": rcpts,
+        # The same recipients as the provider is to show them.
+        "to": to,
+        "cc": cc,
+        "bcc": bcc,
         "reply_to": reply_to,
         "subject": msg.get("Subject", "") or "",
         "text": text_body,
@@ -377,9 +417,12 @@ async def send_brevo(client: httpx.AsyncClient, m: dict):
     # Brevo leaves its thread at the recipient.
     body = {
         "sender": {"email": m["from_email"], "name": m["from_name"] or m["from_email"]},
-        "to": [{"email": r} for r in m["rcpts"]],
+        "to": [{"email": r} for r in m["to"]],
         "subject": m["subject"],
     }
+    for field in ("cc", "bcc"):
+        if m[field]:
+            body[field] = [{"email": r} for r in m[field]]
     if m["html"]:
         body["htmlContent"] = m["html"]
     if m["text"]:
@@ -416,9 +459,12 @@ def _mailersend_id_ok(msg_id: str) -> bool:
 async def send_mailersend(client: httpx.AsyncClient, m: dict):
     body = {
         "from": {"email": m["from_email"], "name": m["from_name"] or m["from_email"]},
-        "to": [{"email": r} for r in m["rcpts"]],
+        "to": [{"email": r} for r in m["to"]],
         "subject": m["subject"],
     }
+    for field in ("cc", "bcc"):
+        if m[field]:
+            body[field] = [{"email": r} for r in m[field]]
     if m["text"]:
         body["text"] = m["text"]
     if m["html"]:
@@ -457,7 +503,10 @@ async def send_mailersend(client: httpx.AsyncClient, m: dict):
 
 async def send_resend(client: httpx.AsyncClient, m: dict):
     frm = f"{m['from_name']} <{m['from_email']}>" if m["from_name"] else m["from_email"]
-    body = {"from": frm, "to": m["rcpts"], "subject": m["subject"]}
+    body = {"from": frm, "to": m["to"], "subject": m["subject"]}
+    for field in ("cc", "bcc"):
+        if m[field]:
+            body[field] = m[field]
     if m["text"]:
         body["text"] = m["text"]
     if m["html"]:
@@ -515,9 +564,12 @@ async def send_smtp2go(client: httpx.AsyncClient, m: dict):
     ipv6 = await _nat64_aaaa(host)  # IPv4-only API reached over IPv6 via NAT64
     body = {
         "sender": f"{m['from_name']} <{m['from_email']}>" if m["from_name"] else m["from_email"],
-        "to": list(m["rcpts"]),
+        "to": list(m["to"]),
         "subject": m["subject"],
     }
+    for field in ("cc", "bcc"):
+        if m[field]:
+            body[field] = list(m[field])
     if m["text"]:
         body["text_body"] = m["text"]
     if m["html"]:
@@ -577,10 +629,13 @@ async def send_postmark(client: httpx.AsyncClient, m: dict):
     frm = f"{m['from_name']} <{m['from_email']}>" if m["from_name"] else m["from_email"]
     body = {
         "From": frm,
-        "To": ",".join(m["rcpts"]),
+        "To": ",".join(m["to"]),
         "Subject": m["subject"],
         "MessageStream": "outbound",
     }
+    for field, name in (("cc", "Cc"), ("bcc", "Bcc")):
+        if m[field]:
+            body[name] = ",".join(m[field])
     if m["text"]:
         body["TextBody"] = m["text"]
     if m["html"]:

@@ -492,6 +492,84 @@ class ThreadingTest(RelayBodyTest):
         self.assertNotIn("headers", body)
 
 
+def addressed(*headers):
+    return b"".join([b"From: Alice <alice@example.org>\r\n", *(h + b"\r\n" for h in headers), b"Subject: hi\r\n\r\nhi\r\n"])
+
+
+class VisibilityTest(RelayBodyTest):
+    """A recipient the message does not show in To or Cc must not be shown by the provider either."""
+
+    def shown(self, raw, rcpts):
+        m = bridge.parse_message(raw, FakeEnvelope(raw, rcpt_tos=rcpts))
+        self.assertEqual(m["rcpts"], rcpts)  # the choice of the provider still sees the envelope
+        return m["to"], m["cc"], m["bcc"]
+
+    def test_two_hidden_at_one_domain(self):
+        raw = addressed(b"To: someone@example.com")
+        self.assertEqual(self.shown(raw, ["one@example.net", "two@example.net"]),
+                         (["alice@example.org"], [], ["one@example.net", "two@example.net"]))
+
+    def test_mixed_and_without_regard_to_case(self):
+        raw = addressed(b"To: Bob <Bob@Example.net>", b"Cc: carol@example.net")
+        self.assertEqual(self.shown(raw, ["bob@example.net", "CAROL@example.net", "eve@example.net"]),
+                         (["bob@example.net"], ["CAROL@example.net"], ["eve@example.net"]))
+
+    def test_only_cc_in_this_envelope_is_the_to(self):
+        raw = addressed(b"To: bob@example.com", b"Cc: carol@example.net")
+        self.assertEqual(self.shown(raw, ["carol@example.net", "eve@example.net"]),
+                         (["carol@example.net"], [], ["eve@example.net"]))
+
+    def test_only_one_hidden_is_the_to(self):
+        raw = addressed(b"To: someone@example.com")
+        self.assertEqual(self.shown(raw, ["eve@example.net"]), (["eve@example.net"], [], []))
+
+    def test_a_forward_has_its_recipient_in_no_header(self):
+        raw = addressed(b"To: alias@example.com", b"Cc: other@example.com")
+        self.assertEqual(self.shown(raw, ["home@example.net"]), (["home@example.net"], [], []))
+
+    def test_the_sender_among_the_hidden_is_named_once(self):
+        self.assertEqual(self.shown(addressed(), ["Alice@example.org", "eve@example.net"]),
+                         (["alice@example.org"], [], ["eve@example.net"]))
+
+    def test_a_display_name_containing_an_address_shows_nobody(self):
+        raw = addressed(b'To: "eve@example.net" <bob@example.net>')
+        self.assertEqual(self.shown(raw, ["bob@example.net", "eve@example.net"]),
+                         (["bob@example.net"], [], ["eve@example.net"]))
+
+    def test_a_folded_header(self):
+        raw = addressed(b"To: Bob <bob@example.net>,\r\n Carol\r\n <carol@example.net>")
+        self.assertEqual(self.shown(raw, ["bob@example.net", "carol@example.net"]),
+                         (["bob@example.net", "carol@example.net"], [], []))
+
+    def test_several_to_headers(self):
+        raw = addressed(b"To: bob@example.net", b"To: carol@example.net")
+        self.assertEqual(self.shown(raw, ["bob@example.net", "carol@example.net", "eve@example.net"]),
+                         (["bob@example.net", "carol@example.net"], [], ["eve@example.net"]))
+
+    def test_every_provider_gets_its_own_field_names(self):
+        raw = addressed(b"To: bob@example.net", b"Cc: carol@example.net")
+        rcpts = ["bob@example.net", "carol@example.net", "eve@example.net", "mallory@example.net"]
+        to, cc, bcc = rcpts[:1], rcpts[1:2], rcpts[2:]
+
+        def objects(addresses):
+            return [{"email": a} for a in addresses]
+
+        expected = {
+            "brevo": {"to": objects(to), "cc": objects(cc), "bcc": objects(bcc)},
+            "mailersend": {"to": objects(to), "cc": objects(cc), "bcc": objects(bcc)},
+            "resend": {"to": to, "cc": cc, "bcc": bcc},
+            "smtp2go": {"to": to, "cc": cc, "bcc": bcc},
+            "postmark": {"To": ",".join(to), "Cc": ",".join(cc), "Bcc": ",".join(bcc)},
+        }
+        self.assertEqual(set(expected), set(bridge.RELAY_REGISTRY))
+        for name, fields in expected.items():
+            with self.subTest(relay=name):
+                body = self.body(bridge.RELAY_REGISTRY[name][0], raw, rcpts)
+                self.assertEqual({k: v for k, v in body.items() if k.lower() in ("to", "cc", "bcc")}, fields)
+                plain = self.body(bridge.RELAY_REGISTRY[name][0], raw, ["bob@example.net"])
+                self.assertEqual({k.lower() for k in plain} & {"cc", "bcc"}, set())
+
+
 def calendar_mail(method=b"REPLY", ctype_method=True):
     """A calendar mail shaped like the ones our mail server sends.
 
