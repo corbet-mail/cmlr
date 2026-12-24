@@ -566,6 +566,9 @@ async def send_smtp2go(client: httpx.AsyncClient, m: dict):
         "sender": f"{m['from_name']} <{m['from_email']}>" if m["from_name"] else m["from_email"],
         "to": list(m["to"]),
         "subject": m["subject"],
+        # The answer must carry `succeeded`. SMTP2GO documents that true, which leaves it out, will become the
+        # default; every accepted mail would then count as failed and be sent again by the next provider.
+        "fastaccept": False,
     }
     for field in ("cc", "bcc"):
         if m[field]:

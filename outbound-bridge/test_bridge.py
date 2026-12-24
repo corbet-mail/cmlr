@@ -478,6 +478,17 @@ class ThreadingTest(RelayBodyTest):
             {"header": "References", "value": REFS},
         ])
 
+    def test_smtp2go_asks_for_a_definite_answer(self):
+        self.assertIs(self.body(bridge.send_smtp2go, MESSAGE)["fastaccept"], False)
+
+        class Undecided(RecordingClient):
+            async def post(self, url, headers=None, json=None, extensions=None):
+                return FakeResponse({"data": {"email_id": "x"}})
+
+        m = bridge.parse_message(MESSAGE, FakeEnvelope(MESSAGE))
+        ok, detail = asyncio.run(bridge.send_smtp2go(Undecided(), m))
+        self.assertFalse(ok, detail)
+
     def test_postmark_passes_headers_and_keeps_our_message_id(self):
         body = self.body(bridge.send_postmark, REPLY)
         self.assertEqual(body["Headers"], [
