@@ -203,6 +203,51 @@ class HttpBehaviourTest(unittest.TestCase):
         finally:
             bridge.deliver_one = real_deliver
 
+    def assert_rejection_closes(self, status, headers, smuggled_token=None):
+        # A request refused before its body was read must close the connection. Otherwise the body is parsed as the
+        # next request on a shared (proxy) connection, and here its unfinished header line swallows the request
+        # line of the next caller's mail, whose recipient header then comes second and loses.
+        start = b"POST / HTTP/1.1\r\nX-Rcpt-To: other@example.test\r\n"
+        if smuggled_token:
+            start += f"Authorization: Bearer {smuggled_token}\r\n".encode()
+        start += b"X-Filler: "
+        proxy = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(proxy.close)
+        proxy.request("POST", "/", body=start, headers=headers)
+        first = proxy.getresponse()
+        first.read()
+        self.assertEqual(first.status, status)
+        self.assertEqual(first.getheader("Connection"), "close")
+        proxy.request("POST", "/", body=b"Subject: good\r\n\r\nhi\r\n", headers={
+            "Authorization": "Bearer test-secret", "X-Mail-From": "s@example.com", "X-Rcpt-To": "good@example.com"})
+        second = proxy.getresponse()
+        second.read()
+        self.assertEqual(second.status, 200)
+        self.assertEqual([i.recipient for i in FakeLMTP.instances], ["good@example.com"])
+
+    def test_unauthorized_request_closes_the_connection(self):
+        self.assert_rejection_closes(401, {"Authorization": "Bearer wrong"})
+
+    def test_missing_recipients_closes_the_connection(self):
+        self.assert_rejection_closes(400, {"Authorization": "Bearer test-secret"})
+
+    def test_bad_content_length_closes_the_connection(self):
+        original = bridge.MAX_SIZE
+        bridge.MAX_SIZE = 40
+        try:
+            self.assert_rejection_closes(400, {"Authorization": "Bearer test-secret", "X-Rcpt-To": "r@example.com"})
+        finally:
+            bridge.MAX_SIZE = original
+
+    def test_forbidden_client_closes_the_connection(self):
+        bridge.ALLOWED_CLIENTS = {"192.0.2.1"}
+        proxy = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(proxy.close)
+        proxy.request("POST", "/", body=b"POST / HTTP/1.1\r\n", headers={"Authorization": "Bearer test-secret"})
+        response = proxy.getresponse()
+        response.read()
+        self.assertEqual((response.status, response.getheader("Connection")), (403, "close"))
+
     def test_wrong_bearer_is_rejected(self):
         self.assertEqual(self.post(token="wrong"), 401)
 

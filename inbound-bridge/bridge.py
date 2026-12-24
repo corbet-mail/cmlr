@@ -306,6 +306,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(b)))
             if close:
+                self.close_connection = True
                 self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(b)
@@ -336,10 +337,10 @@ class Handler(BaseHTTPRequestHandler):
             # than "which remote parties may inject mail". The bearer
             # secret below is what actually gates that.
             LOG.warning("client %s not in allow-list", self.client_address)
-            return self._reply(403, "forbidden")
+            return self._reply(403, "forbidden", close=True)
         if SECRET and self.headers.get("Authorization", "") != f"Bearer {SECRET}":
             LOG.warning("auth fail from %s", self.client_address)
-            return self._reply(401, "unauthorized")
+            return self._reply(401, "unauthorized", close=True)
         pause = pause_state()
         if pause is not None:
             # Before the body is read and before LMTP: nothing is consumed or delivered. Close the connection
@@ -353,13 +354,13 @@ class Handler(BaseHTTPRequestHandler):
         mail_from = (self.headers.get("X-Mail-From") or "").strip().strip("<>")
         rcpts = [r.strip().strip("<>") for r in (self.headers.get("X-Rcpt-To") or "").split(",") if r.strip()]
         if not rcpts:
-            return self._reply(400, "missing X-Rcpt-To")
+            return self._reply(400, "missing X-Rcpt-To", close=True)
         try:
             n = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             n = 0
         if n <= 0 or n > MAX_SIZE:
-            return self._reply(400, f"bad content length {n}")
+            return self._reply(400, f"bad content length {n}", close=True)
         raw = tag_cloudflare_auth(self.rfile.read(n))
 
         results, ok_any, tempfail_any = {}, False, False
