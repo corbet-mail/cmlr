@@ -1,9 +1,16 @@
 # cmlr
 
-Two small mail glue daemons for a self-hosted mail server on an IPv6-only host:
+Two small mail glue daemons for a self-hosted mail server:
 
 - `outbound-bridge/`: SMTP in, HTTP provider API out, with an ordered failover chain (Python; httpx, aiosmtpd).
 - `inbound-bridge/`: HTTP in, LMTP to the local mail server (Python, stdlib only).
+
+Sending outbound mail through a pool of HTTP providers is a deliberate choice, not a workaround
+for a host that cannot reach SMTP. Even when a server could deliver over SMTP itself, routing
+through the pool keeps the server's own address hidden (providers send from theirs and messages
+are rebuilt for their HTTP APIs without `Received` lines), avoids depending on a single provider
+by trying an ordered chain on refusal or failure, lets particular receivers use the provider
+that reaches them best, and allows adding a provider without the mail server knowing.
 
 Each directory has its own offline unit tests (`test_bridge.py`).
 
