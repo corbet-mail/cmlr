@@ -20,6 +20,9 @@ mode = "all-systems"
 
 # Pre-existing nix checks above preserved verbatim; Crow job wiring appended below.
 
+# The job's persistent environment, set up by ccid (moon and proto always). Two runs of this repository run at the same time.
+[runtime]
+
 [render]
 render_schema = 2
 [jobs.verify]
@@ -27,7 +30,7 @@ scheduler = "forgejo"
 runs_on = "linux"
 checks = ["native", "list"]
 workflow = "ci"
-command = ["bash", ".ci/run-cached.sh"]
+command = ["ccid:run-declared-checks"]
 
 # The multi-arch evaluation by hand (workflow_dispatch only, never a push or pull request): it needs far more memory
 # than the per-push verify, so it runs on request and before a release instead.
@@ -36,5 +39,5 @@ scheduler = "forgejo"
 runs_on = "linux"
 checks = ["all-systems"]
 workflow = "heavy"
-command = ["bash", ".ci/run-cached.sh"]
+command = ["ccid:run-declared-checks"]
 events = ["manual"]
