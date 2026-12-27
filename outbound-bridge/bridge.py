@@ -55,6 +55,7 @@ from email.utils import getaddresses, parseaddr
 
 import httpx
 from aiosmtpd.controller import Controller
+from aiosmtpd.smtp import SMTP
 
 LOG = logging.getLogger("mail-bridge")
 
@@ -104,6 +105,9 @@ def _redact_text(text):
 LISTEN_HOST = os.environ.get("BRIDGE_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("BRIDGE_PORT", "2525"))
 HTTP_TIMEOUT = float(os.environ.get("BRIDGE_HTTP_TIMEOUT", "30"))
+# A container runtime sends SIGKILL after 30 seconds; 20 seconds leaves time
+# for in-flight DATA deliveries to finish and the process to exit cleanly.
+SHUTDOWN_TIMEOUT = 20.0
 
 # aiosmtpd has no message-size cap of its own by default, and the whole
 # message is buffered in memory before handle_DATA ever runs -- without an
@@ -909,6 +913,103 @@ class BridgeHandler:
         return "451 4.4.0 all relays failed, will retry"
 
 
+class _SMTP(SMTP):
+    def __init__(self, handler, controller, **kwargs):
+        super().__init__(handler, **kwargs)
+        self._controller = controller
+
+    def connection_made(self, transport):
+        super().connection_made(transport)
+        self._controller._transports.add(transport)
+        if self._controller._stopping:
+            transport.abort()
+
+    def connection_lost(self, error):
+        self._controller._transports.discard(self.transport)
+        super().connection_lost(error)
+
+    async def _call_handler_hook(self, command, *args):
+        if command == "DATA":
+            if self._controller._stopping:
+                if self.transport is not None:
+                    self.transport.abort()
+                raise asyncio.CancelledError
+            if self.transport is not None:
+                self._controller._delivering.add(self.transport)
+        return await super()._call_handler_hook(command, *args)
+
+    async def smtp_DATA(self, arg):
+        transport = self.transport
+        try:
+            await super().smtp_DATA(arg)
+        finally:
+            self._controller._delivering.discard(transport)
+            if self._controller._stopping and self.transport is not None:
+                self.transport.close()
+        if self._controller._stopping:
+            raise asyncio.CancelledError
+
+
+class _Controller(Controller):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._stopping = False
+        self._transports = set()
+        self._delivering = set()
+        self._shutdown_task = None
+
+    def factory(self):
+        return _SMTP(self.handler, self, **self.SMTP_kwargs)
+
+    async def _shutdown(self, timeout):
+        server = self.server
+        if server is not None:
+            server.close()
+            # Cancel any accept task queued just before server.close(): in
+            # Python 3.14 its _attach() raises on a closed server and leaves a
+            # half-built transport whose __del__ later fails in _detach().
+            for task in asyncio.all_tasks(self.loop):
+                coro = task.get_coro()
+                if getattr(coro, "__name__", None) == "_accept_connection2":
+                    frame = getattr(coro, "cr_frame", None)
+                    if frame is not None and frame.f_locals.get("transport") is None:
+                        conn = frame.f_locals.get("conn")
+                        if conn is not None:
+                            conn.close()
+                    task.cancel()
+            for transport in list(self._transports):
+                if transport not in self._delivering:
+                    transport.abort()
+            try:
+                await asyncio.wait_for(server.wait_closed(), timeout=timeout)
+            except TimeoutError:
+                LOG.warning("shutdown grace period (%.1fs) expired; aborting open connections", timeout)
+                server.abort_clients()
+                await server.wait_closed()
+        current = asyncio.current_task()
+        pending = [t for t in asyncio.all_tasks(self.loop) if t is not current]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self.loop.stop()
+
+    def _start_shutdown(self, timeout):
+        if not self._stopping:
+            self._stopping = True
+            self._shutdown_task = self.loop.create_task(self._shutdown(timeout))
+
+    def stop(self, no_assert: bool = False, timeout=None):
+        assert no_assert or self._thread is not None, "SMTP daemon not running"
+        if timeout is None:
+            timeout = SHUTDOWN_TIMEOUT
+        if self._thread is not None:
+            self.loop.call_soon_threadsafe(self._start_shutdown, timeout)
+            self._thread.join()
+            self._thread = None
+        self._cleanup()
+
+
 def main():
     logging.basicConfig(
         level=os.environ.get("BRIDGE_LOG_LEVEL", "INFO"),
@@ -929,7 +1030,7 @@ def main():
         "on" if handler.ms_routing_enabled else "off",
         handler.ms_routing_name,
     )
-    controller = Controller(
+    controller = _Controller(
         handler,
         hostname=LISTEN_HOST,
         port=LISTEN_PORT,
@@ -944,6 +1045,11 @@ def main():
     controller.start()
     signal.sigwait(stop_signals)
     LOG.info("stopping")
+    # A second signal ends the process at once; a handler calling os._exit
+    # works even as PID 1 in a container, where the kernel ignores SIG_DFL.
+    for sig in stop_signals:
+        signal.signal(sig, lambda signum, _frame: os._exit(128 + signum))
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, stop_signals)
     controller.stop()
 
 
