@@ -48,6 +48,7 @@
             install -Dm755 ${srcOf name}/bridge.py $out/bin/cmlr-${name}
             patchShebangs $out/bin
             cp ${./LICENSE} $out/share/licenses/cmlr/LICENSE
+            cp -r ${./LICENSES} $out/share/licenses/cmlr/LICENSES
           '';
     in
     {

@@ -18,7 +18,7 @@ Deployed through [nixmail-corbet-ch](https://forge.corbet.ch/corbet-nix/nixmail-
 which owns the NixOS modules and consumes this repo as a flake input. The history of both
 directories was extracted from that repository.
 
-Licence: MIT (see `LICENSE`).
+Licence: `LGPL-3.0-only WITH LGPL-3.0-linking-exception`; see `LICENSE`.
 
 ```
 nix flake check   # runs both unit suites
