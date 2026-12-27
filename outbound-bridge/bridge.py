@@ -44,7 +44,6 @@ modify the loop.
 import asyncio
 import base64
 import ipaddress
-import threading
 import email
 import logging
 import os
@@ -936,23 +935,16 @@ def main():
         port=LISTEN_PORT,
         data_size_limit=MAX_MESSAGE_SIZE,
     )
-    # SIGTERM (what a container runtime or service manager sends to stop) ends the program the way Ctrl-C does: the
-    # controller stops and the process exits 0, so it can run as /bin/cmlr-outbound-bridge without a wrapper.
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    # SIGTERM (what a container runtime or service manager sends to stop) and Ctrl-C both end the program with exit 0,
+    # so it can run as /bin/cmlr-outbound-bridge without a wrapper. They are blocked before the controller starts and
+    # taken from the queue afterwards: one that arrives while it starts waits instead of breaking off the start.
+    # The controller has its own event loop in a thread of its own, which inherits the block.
+    stop_signals = {signal.SIGTERM, signal.SIGINT}
+    signal.pthread_sigmask(signal.SIG_BLOCK, stop_signals)
     controller.start()
-    try:
-        # Python 3.14: asyncio.get_event_loop() no longer creates a loop in
-        # MainThread (it RAISES) — a bridge relying on the old behaviour
-        # here would crash-loop the instant a host upgrades past that
-        # version. The aiosmtpd Controller runs its own event loop in a
-        # separate thread anyway; the main thread only needs to park until
-        # shutdown, which threading.Event().wait() does without touching
-        # asyncio's loop machinery at all.
-        threading.Event().wait()
-    except KeyboardInterrupt:
-        LOG.info("stopping")
-    finally:
-        controller.stop()
+    signal.sigwait(stop_signals)
+    LOG.info("stopping")
+    controller.stop()
 
 
 if __name__ == "__main__":

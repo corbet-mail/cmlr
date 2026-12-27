@@ -773,7 +773,13 @@ class SigtermTest(unittest.TestCase):
             while True:
                 self.assertIsNone(proc.poll(), "the program exited before it listened")
                 try:
-                    socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                    with socket.create_connection(("127.0.0.1", port), timeout=5) as probe:
+                        # Ended by the server's own close: a connection still open at the stop makes asyncio
+                        # complain on stderr while the interpreter ends.
+                        probe.recv(1024)
+                        probe.sendall(b"QUIT\r\n")
+                        while probe.recv(1024):
+                            pass
                     break
                 except OSError:
                     if time.monotonic() > deadline:
@@ -789,6 +795,28 @@ class SigtermTest(unittest.TestCase):
                 proc.kill()
                 proc.wait()
             proc.stderr.close()
+
+    def test_sigterm_while_the_listener_starts_ends_the_program_cleanly(self):
+        program = (
+            "import os, signal, bridge\n"
+            "start = bridge.Controller.start\n"
+            "def interrupted(self):\n"
+            "    os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    start(self)\n"
+            "bridge.Controller.start = interrupted\n"
+            "bridge.main()\n")
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        env = dict(os.environ)
+        for key in ("BREVO_API_KEY", "MAILERSEND_API_KEY", "SMTP2GO_API_KEY", "POSTMARK_API_KEY", "BRIDGE_RELAY_CHAIN"):
+            env.pop(key, None)
+        env.update({"BRIDGE_HOST": "127.0.0.1", "BRIDGE_PORT": str(port), "RESEND_API_KEY": "fictional-key",
+                    "BRIDGE_MS_ROUTING_ENABLE": "false"})
+        done = subprocess.run([sys.executable, "-c", program], cwd=os.path.dirname(os.path.abspath(__file__)),
+                              env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
 
 
 if __name__ == "__main__":
