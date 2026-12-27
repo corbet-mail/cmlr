@@ -16,12 +16,16 @@ Stdlib unittest, no pytest.
 import asyncio
 import base64
 import http.server
+import inspect
 import ipaddress
 import os
+import re
+import select
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -768,25 +772,9 @@ class SigtermTest(unittest.TestCase):
         })
         proc = subprocess.Popen(
             [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "bridge.py")],
-            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            env=env, stdout=subprocess.PIPE, bufsize=0, stderr=subprocess.PIPE)
         try:
-            # Ready once the listener accepts a connection; the handler is installed before the listener opens.
-            deadline = time.monotonic() + 15
-            while True:
-                self.assertIsNone(proc.poll(), "the program exited before it listened")
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=5) as probe:
-                        # Ended by the server's own close: a connection still open at the stop makes asyncio
-                        # complain on stderr while the interpreter ends.
-                        probe.recv(1024)
-                        probe.sendall(b"QUIT\r\n")
-                        while probe.recv(1024):
-                            pass
-                    break
-                except OSError:
-                    if time.monotonic() > deadline:
-                        self.fail("the program never listened")
-                    time.sleep(0.05)
+            self._wait_ready(proc)
             proc.send_signal(signal.SIGTERM)
             code = proc.wait(timeout=5)
             stderr = proc.stderr.read().decode(errors="replace")
@@ -796,6 +784,7 @@ class SigtermTest(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+            proc.stdout.close()
             proc.stderr.close()
 
     def _base_env(self, port):
@@ -814,6 +803,29 @@ class SigtermTest(unittest.TestCase):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             return s.getsockname()[1]
+
+    def _read_line_until(self, proc, marker, timeout=15):
+        deadline = time.monotonic() + timeout
+        line = b""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.fail(f"timed out waiting for {marker!r}")
+            ready, _, _ = select.select([proc.stdout], [], [], remaining)
+            if not ready:
+                self.fail(f"timed out waiting for {marker!r}")
+            ch = proc.stdout.read(1)
+            if not ch:
+                stderr = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+                self.fail(f"the program exited before emitting {marker!r} (code={proc.poll()}): {stderr}")
+            line += ch
+            if ch == b"\n":
+                if marker in line:
+                    return line
+                line = b""
+
+    def _wait_ready(self, proc, timeout=15):
+        return self._read_line_until(proc, b"mail-bridge listening on ", timeout=timeout)
 
     def _wait_listening(self, proc, port, timeout=15):
         deadline = time.monotonic() + timeout
@@ -880,7 +892,9 @@ class SigtermTest(unittest.TestCase):
         return httpd, f"http://127.0.0.1:{port}/send", lambda: count[0]
 
     def _start_bridge_with_provider(self, port, provider_url, shutdown_timeout=None):
-        timeout_line = f"bridge.SHUTDOWN_TIMEOUT = {shutdown_timeout!r}\n" if shutdown_timeout is not None else ""
+        env = self._base_env(port)
+        if shutdown_timeout is not None:
+            env["BRIDGE_SHUTDOWN_TIMEOUT"] = str(shutdown_timeout)
         program = (
             "import bridge\n"
             f"PROVIDER_URL = {provider_url!r}\n"
@@ -888,14 +902,14 @@ class SigtermTest(unittest.TestCase):
             "    r = await client.post(PROVIDER_URL, json=m)\n"
             "    return (r.status_code == 200, f'fake {r.status_code}')\n"
             "bridge.RELAY_REGISTRY['resend'] = (fake_send, 'fictional-key')\n"
-            + timeout_line
-            + "bridge.main()\n"
+            "bridge.main()\n"
         )
         return subprocess.Popen(
             [sys.executable, "-c", program],
             cwd=os.path.dirname(os.path.abspath(__file__)),
-            env=self._base_env(port),
-            stdout=subprocess.DEVNULL,
+            env=env,
+            stdout=subprocess.PIPE,
+            bufsize=0,
             stderr=subprocess.PIPE,
         )
 
@@ -971,16 +985,17 @@ class SigtermTest(unittest.TestCase):
                 timeout=15,
             )
             self.assertNotEqual(done.returncode, 0)
+            self.assertNotIn("mail-bridge listening on", done.stdout)
 
     def test_silent_open_connection_at_stop(self):
         port = self._free_port()
         proc = subprocess.Popen(
             [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "bridge.py")],
-            env=self._base_env(port), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            env=self._base_env(port), stdout=subprocess.PIPE, bufsize=0, stderr=subprocess.PIPE)
         silent_raw = None
         silent_greeted = None
         try:
-            self._wait_listening(proc, port)
+            self._wait_ready(proc)
             silent_raw = socket.create_connection(("127.0.0.1", port), timeout=5)
             silent_greeted = socket.create_connection(("127.0.0.1", port), timeout=5)
             greeting = self._read_smtp_reply(silent_greeted)
@@ -998,6 +1013,7 @@ class SigtermTest(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+            proc.stdout.close()
             proc.stderr.close()
 
     def test_sigterm_before_smtp_command_loop_ends_cleanly(self):
@@ -1063,7 +1079,7 @@ class SigtermTest(unittest.TestCase):
         proc = self._start_bridge_with_provider(port, url)
         sock = None
         try:
-            self._wait_listening(proc, port)
+            self._wait_ready(proc)
             sock = socket.create_connection(("127.0.0.1", port), timeout=5)
             self._send_smtp_data(sock)
             self.assertTrue(reached.wait(timeout=5), "fake provider was not reached")
@@ -1084,6 +1100,7 @@ class SigtermTest(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+            proc.stdout.close()
             proc.stderr.close()
             httpd.shutdown()
             httpd.server_close()
@@ -1096,7 +1113,7 @@ class SigtermTest(unittest.TestCase):
         proc = self._start_bridge_with_provider(port, url, shutdown_timeout=0.5)
         sock = None
         try:
-            self._wait_listening(proc, port)
+            self._wait_ready(proc)
             sock = socket.create_connection(("127.0.0.1", port), timeout=5)
             self._send_smtp_data(sock)
             self.assertTrue(reached.wait(timeout=5), "fake provider was not reached")
@@ -1108,8 +1125,9 @@ class SigtermTest(unittest.TestCase):
             self.assertNotIn(b"250", reply)
             self.assertEqual(reply, b"")
             stderr = proc.stderr.read().decode(errors="replace")
-            self.assertEqual(code, 0, stderr)
+            self.assertNotEqual(code, 0, stderr)
             self.assertGreaterEqual(elapsed, 0.35)
+            self.assertLess(elapsed, 1.5)
             self.assertNotIn("Traceback", stderr)
         finally:
             release.set()
@@ -1118,6 +1136,7 @@ class SigtermTest(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+            proc.stdout.close()
             proc.stderr.close()
             httpd.shutdown()
             httpd.server_close()
@@ -1132,7 +1151,7 @@ class SigtermTest(unittest.TestCase):
                 proc = self._start_bridge_with_provider(port, url, shutdown_timeout=10.0)
                 sock = None
                 try:
-                    self._wait_listening(proc, port)
+                    self._wait_ready(proc)
                     sock = socket.create_connection(("127.0.0.1", port), timeout=5)
                     self._send_smtp_data(sock)
                     self.assertTrue(reached.wait(timeout=5), "fake provider was not reached")
@@ -1153,9 +1172,346 @@ class SigtermTest(unittest.TestCase):
                     if proc.poll() is None:
                         proc.kill()
                         proc.wait()
+                    proc.stdout.close()
                     proc.stderr.close()
                     httpd.shutdown()
                     httpd.server_close()
+
+    def test_shutdown_timeout_exceeds_http_timeout_and_is_configurable(self):
+        self.assertGreater(bridge.SHUTDOWN_TIMEOUT, bridge.HTTP_TIMEOUT)
+        env = self._base_env(self._free_port())
+        env["BRIDGE_SHUTDOWN_TIMEOUT"] = "42.5"
+        done = subprocess.run(
+            [sys.executable, "-c", "import bridge; print(bridge.SHUTDOWN_TIMEOUT)"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), "42.5")
+
+    def test_shutdown_deadline_bounds_hung_teardown(self):
+        port = self._free_port()
+        env = self._base_env(port)
+        env["BRIDGE_SHUTDOWN_TIMEOUT"] = "0.5"
+        program = (
+            "import asyncio, bridge\n"
+            "orig_start = bridge.Controller.start\n"
+            "async def stubborn():\n"
+            "    while True:\n"
+            "        try:\n"
+            "            await asyncio.sleep(60)\n"
+            "        except asyncio.CancelledError:\n"
+            "            pass\n"
+            "def start_with_stubborn(self):\n"
+            "    orig_start(self)\n"
+            "    self.loop.call_soon_threadsafe(self.loop.create_task, stubborn())\n"
+            "bridge.Controller.start = start_with_stubborn\n"
+            "bridge.main()\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", program],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=env,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            self._wait_ready(proc)
+            t0 = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            code = proc.wait(timeout=3)
+            elapsed = time.monotonic() - t0
+            stderr = proc.stderr.read().decode(errors="replace")
+            self.assertNotEqual(code, 0, stderr)
+            self.assertGreaterEqual(elapsed, 0.35)
+            self.assertLess(elapsed, 1.5)
+            self.assertNotIn("Traceback", stderr)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+
+    def test_stop_during_dns_starts_no_provider_call_and_defers(self):
+        reached = threading.Event()
+        release = threading.Event()
+        release.set()
+        httpd, url, get_count = self._start_fake_provider(reached, release)
+        port = self._free_port()
+        env = self._base_env(port)
+        env["BRIDGE_MS_ROUTING_ENABLE"] = "true"
+        env["BRIDGE_MS_ROUTING_RELAY"] = "resend"
+        program = (
+            "import asyncio, sys, bridge\n"
+            f"PROVIDER_URL = {url!r}\n"
+            "async def fake_send(client, m):\n"
+            "    r = await client.post(PROVIDER_URL, json=m)\n"
+            "    return (r.status_code == 200, f'fake {r.status_code}')\n"
+            "async def slow_dns(rcpts):\n"
+            "    print('IN_DNS', flush=True)\n"
+            "    await asyncio.to_thread(sys.stdin.readline)\n"
+            "    return False\n"
+            "bridge.RELAY_REGISTRY['resend'] = (fake_send, 'fictional-key')\n"
+            "bridge.any_recipient_microsoft = slow_dns\n"
+            "bridge.main()\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", program],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+            stderr=subprocess.PIPE,
+        )
+        sock = None
+        try:
+            self._wait_ready(proc)
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            self._send_smtp_data(sock)
+            self._read_line_until(proc, b"IN_DNS", timeout=5)
+            proc.send_signal(signal.SIGTERM)
+            self._wait_refused(port, timeout=3)
+            proc.stdin.write(b"go\n")
+            proc.stdin.flush()
+            reply = self._read_smtp_reply(sock)
+            self.assertTrue(reply.startswith(b"4"), reply)
+            self.assertEqual(get_count(), 0)
+            code = proc.wait(timeout=5)
+            stderr = proc.stderr.read().decode(errors="replace")
+            self.assertEqual(code, 0, stderr)
+            self.assertNotIn("Traceback", stderr)
+        finally:
+            if sock is not None:
+                sock.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_stop_during_nat64_dns_starts_no_provider_call_and_defers(self):
+        reached = threading.Event()
+        release = threading.Event()
+        release.set()
+        httpd, url, get_count = self._start_fake_provider(reached, release)
+        port = self._free_port()
+        program = (
+            "import asyncio, sys, bridge\n"
+            f"PROVIDER_URL = {url!r}\n"
+            "async def fake_send(client, m):\n"
+            "    print('IN_NAT64', flush=True)\n"
+            "    await asyncio.to_thread(sys.stdin.readline)\n"
+            "    r = await client.post(PROVIDER_URL, json=m)\n"
+            "    return (r.status_code == 200, f'fake {r.status_code}')\n"
+            "bridge.RELAY_REGISTRY['resend'] = (fake_send, 'fictional-key')\n"
+            "bridge.main()\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", program],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=self._base_env(port),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+            stderr=subprocess.PIPE,
+        )
+        sock = None
+        try:
+            self._wait_ready(proc)
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            self._send_smtp_data(sock)
+            self._read_line_until(proc, b"IN_NAT64", timeout=5)
+            proc.send_signal(signal.SIGTERM)
+            self._wait_refused(port, timeout=3)
+            proc.stdin.write(b"go\n")
+            proc.stdin.flush()
+            reply = self._read_smtp_reply(sock)
+            self.assertTrue(reply.startswith(b"4"), reply)
+            self.assertEqual(get_count(), 0)
+            code = proc.wait(timeout=5)
+            stderr = proc.stderr.read().decode(errors="replace")
+            self.assertEqual(code, 0, stderr)
+            self.assertNotIn("Traceback", stderr)
+        finally:
+            if sock is not None:
+                sock.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
+            httpd.shutdown()
+            httpd.server_close()
+
+    def _start_status_provider(self, status_code, reached=None, release=None):
+        lock = threading.Lock()
+        count = [0]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                if reached is not None:
+                    reached.set()
+                if release is not None:
+                    release.wait(timeout=15)
+                with lock:
+                    count[0] += 1
+                try:
+                    self.send_response(status_code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, format, *args):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        httpd = Server(("127.0.0.1", 0), Handler)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd, f"http://127.0.0.1:{port}/send", lambda: count[0]
+
+    def test_stop_during_failover_starts_no_next_provider_call_and_defers(self):
+        reached1 = threading.Event()
+        release1 = threading.Event()
+        httpd1, url1, count1 = self._start_status_provider(500, reached=reached1, release=release1)
+        httpd2, url2, count2 = self._start_status_provider(200)
+        port = self._free_port()
+        env = self._base_env(port)
+        env["BREVO_API_KEY"] = "fictional-key-1"
+        env["BRIDGE_RELAY_CHAIN"] = "brevo,resend"
+        program = (
+            "import bridge\n"
+            f"URL1 = {url1!r}\n"
+            f"URL2 = {url2!r}\n"
+            "async def first_send(client, m):\n"
+            "    r = await client.post(URL1, json=m)\n"
+            "    return (r.status_code == 200, f'first {r.status_code}')\n"
+            "async def second_send(client, m):\n"
+            "    r = await client.post(URL2, json=m)\n"
+            "    return (r.status_code == 200, f'second {r.status_code}')\n"
+            "bridge.RELAY_REGISTRY['brevo'] = (first_send, 'fictional-key-1')\n"
+            "bridge.RELAY_REGISTRY['resend'] = (second_send, 'fictional-key-2')\n"
+            "bridge.main()\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", program],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=env,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+            stderr=subprocess.PIPE,
+        )
+        sock = None
+        try:
+            self._wait_ready(proc)
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            self._send_smtp_data(sock)
+            self.assertTrue(reached1.wait(timeout=5), "first provider was not reached")
+            proc.send_signal(signal.SIGTERM)
+            self._wait_refused(port, timeout=3)
+            release1.set()
+            reply = self._read_smtp_reply(sock)
+            self.assertEqual(count1(), 1)
+            self.assertEqual(count2(), 0)
+            self.assertTrue(reply.startswith(b"4"), reply)
+            code = proc.wait(timeout=5)
+            stderr = proc.stderr.read().decode(errors="replace")
+            self.assertEqual(code, 0, stderr)
+            self.assertNotIn("Traceback", stderr)
+        finally:
+            release1.set()
+            if sock is not None:
+                sock.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+            httpd1.shutdown()
+            httpd1.server_close()
+            httpd2.shutdown()
+            httpd2.server_close()
+
+    def test_no_private_aiosmtpd_or_asyncio_hooks(self):
+        import aiosmtpd.controller
+        import aiosmtpd.smtp
+
+        self.assertNotIn("_call_handler_hook", bridge._SMTP.__dict__)
+        forbidden = (
+            "_thread",
+            "_cleanup",
+            "_accept_connection2",
+            "cr_frame",
+            "f_locals",
+            "_call_handler_hook",
+        )
+        for cls in (bridge._Controller, bridge._SMTP):
+            src = inspect.getsource(cls)
+            for name in forbidden:
+                self.assertIsNone(
+                    re.search(rf"\b{re.escape(name)}\b", src),
+                    f"{cls.__name__} must not reference {name}",
+                )
+
+        controller_attrs = ("factory", "start", "stop", "server", "loop", "handler", "SMTP_kwargs")
+        ctrl_probe = aiosmtpd.controller.Controller(object(), hostname="127.0.0.1", port=0)
+        try:
+            for attr in controller_attrs:
+                self.assertTrue(hasattr(ctrl_probe, attr), f"Controller missing public attribute {attr}")
+        finally:
+            ctrl_probe.loop.close()
+        for attr in ("connection_made", "connection_lost", "smtp_DATA"):
+            self.assertTrue(hasattr(aiosmtpd.smtp.SMTP, attr), f"SMTP missing public attribute {attr}")
+
+    def test_signal_during_imports_ends_cleanly(self):
+        bridge_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bridge.py")
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    sitecustomize = os.path.join(tmpdir, "sitecustomize.py")
+                    with open(sitecustomize, "w", encoding="utf-8") as fh:
+                        fh.write(
+                            "import os, signal, sys\n"
+                            "class _SignalOnHttpx:\n"
+                            "    fired = False\n"
+                            "    def find_spec(self, fullname, path, target=None):\n"
+                            "        if fullname == 'httpx' and not self.fired:\n"
+                            "            self.fired = True\n"
+                            f"            os.kill(os.getpid(), {int(sig)})\n"
+                            "        return None\n"
+                            "sys.meta_path.insert(0, _SignalOnHttpx())\n"
+                        )
+                    env = self._base_env(self._free_port())
+                    prev_pythonpath = env.get("PYTHONPATH", "")
+                    env["PYTHONPATH"] = f"{tmpdir}:{prev_pythonpath}" if prev_pythonpath else tmpdir
+                    done = subprocess.run(
+                        [sys.executable, bridge_path],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(done.returncode, 0, f"sig={sig} rc={done.returncode} stderr={done.stderr}")
+                    self.assertNotIn("Traceback", done.stderr)
 
 
 if __name__ == "__main__":

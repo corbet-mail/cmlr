@@ -41,6 +41,13 @@ relay per message" -- there is no separate lock or idempotency key
 enforcing it structurally, so preserve that early-return if you ever
 modify the loop.
 """
+import signal
+
+# Block stop signals before any other import so a signal during startup waits cleanly.
+_STOP_SIGNALS = {signal.SIGTERM, signal.SIGINT}
+if __name__ == "__main__":
+    signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+
 import asyncio
 import base64
 import ipaddress
@@ -48,8 +55,8 @@ import email
 import logging
 import os
 import re
-import signal
 import sys
+import threading
 from email import policy
 from email.utils import getaddresses, parseaddr
 
@@ -105,9 +112,9 @@ def _redact_text(text):
 LISTEN_HOST = os.environ.get("BRIDGE_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("BRIDGE_PORT", "2525"))
 HTTP_TIMEOUT = float(os.environ.get("BRIDGE_HTTP_TIMEOUT", "30"))
-# A container runtime sends SIGKILL after 30 seconds; 20 seconds leaves time
-# for in-flight DATA deliveries to finish and the process to exit cleanly.
-SHUTDOWN_TIMEOUT = 20.0
+# Exceeds HTTP_TIMEOUT so an in-flight provider call can finish and reply 250;
+# the deployment termination grace must exceed this deadline (at least 45s).
+SHUTDOWN_TIMEOUT = float(os.environ.get("BRIDGE_SHUTDOWN_TIMEOUT", "35"))
 
 # aiosmtpd has no message-size cap of its own by default, and the whole
 # message is buffered in memory before handle_DATA ever runs -- without an
@@ -815,10 +822,16 @@ def build_chain():
     return [(name, RELAY_REGISTRY[name][0]) for name in order if RELAY_REGISTRY[name][1]]
 
 
+class _Stopping(Exception):
+    pass
+
+
 # --------------------------------------------------------------------------
 # SMTP handler
 # --------------------------------------------------------------------------
 class BridgeHandler:
+    stopping = False
+
     def __init__(self):
         self.chain = build_chain()
 
@@ -871,6 +884,11 @@ class BridgeHandler:
             LOG.warning("rejecting DATA from disallowed client %s", client_ip)
             return "550 5.7.1 relaying denied"
 
+        if hasattr(server, "mark_delivering"):
+            server.mark_delivering()
+        if self.stopping:
+            return "421 4.3.2 shutting down, try again later"
+
         try:
             m = parse_message(envelope.content, envelope)
         except Exception as exc:  # noqa: BLE001
@@ -880,7 +898,14 @@ class BridgeHandler:
         if not m["from_email"] or not m["rcpts"]:
             return "550 5.1.0 missing sender or recipient"
 
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+        async def _block_if_stopping(_request):
+            if self.stopping:
+                raise _Stopping
+
+        async with httpx.AsyncClient(
+            timeout=HTTP_TIMEOUT,
+            event_hooks={"request": [_block_if_stopping]},
+        ) as client:
             # Microsoft-hosted recipients deliver best through the
             # MS-routing relay's reputation: route them there first, still
             # failing over to the base chain on error or once that relay's
@@ -899,8 +924,14 @@ class BridgeHandler:
                 ]
             last = "no relay configured"
             for name, fn in chain:
+                if self.stopping:
+                    LOG.info("stopping; deferring delivery")
+                    return "421 4.3.2 shutting down, try again later"
                 try:
                     ok, detail = await fn(client, m)
+                except _Stopping:
+                    LOG.info("stopping; deferring delivery")
+                    return "421 4.3.2 shutting down, try again later"
                 except Exception as exc:  # noqa: BLE001
                     ok, detail = False, f"{name} exception: {exc}"
                 if ok:
@@ -926,17 +957,12 @@ class _SMTP(SMTP):
 
     def connection_lost(self, error):
         self._controller._transports.discard(self.transport)
+        self._controller._delivering.discard(self.transport)
         super().connection_lost(error)
 
-    async def _call_handler_hook(self, command, *args):
-        if command == "DATA":
-            if self._controller._stopping:
-                if self.transport is not None:
-                    self.transport.abort()
-                raise asyncio.CancelledError
-            if self.transport is not None:
-                self._controller._delivering.add(self.transport)
-        return await super()._call_handler_hook(command, *args)
+    def mark_delivering(self):
+        if self.transport is not None:
+            self._controller._delivering.add(self.transport)
 
     async def smtp_DATA(self, arg):
         transport = self.transport
@@ -956,70 +982,61 @@ class _Controller(Controller):
         self._stopping = False
         self._transports = set()
         self._delivering = set()
-        self._shutdown_task = None
 
     def factory(self):
         return _SMTP(self.handler, self, **self.SMTP_kwargs)
 
-    async def _shutdown(self, timeout):
+    async def _drain(self):
+        self._stopping = True
+        self.handler.stopping = True
         server = self.server
         if server is not None:
             server.close()
-            # Cancel any accept task queued just before server.close(): in
-            # Python 3.14 its _attach() raises on a closed server and leaves a
-            # half-built transport whose __del__ later fails in _detach().
-            for task in asyncio.all_tasks(self.loop):
-                coro = task.get_coro()
-                if getattr(coro, "__name__", None) == "_accept_connection2":
-                    frame = getattr(coro, "cr_frame", None)
-                    if frame is not None and frame.f_locals.get("transport") is None:
-                        conn = frame.f_locals.get("conn")
-                        if conn is not None:
-                            conn.close()
-                    task.cancel()
+            # Yield once so already-accepted connections see the closed server or abort in connection_made.
+            await asyncio.sleep(0)
             for transport in list(self._transports):
                 if transport not in self._delivering:
                     transport.abort()
-            try:
-                await asyncio.wait_for(server.wait_closed(), timeout=timeout)
-            except TimeoutError:
-                LOG.warning("shutdown grace period (%.1fs) expired; aborting open connections", timeout)
-                server.abort_clients()
-                await server.wait_closed()
+            await server.wait_closed()
         current = asyncio.current_task()
         pending = [t for t in asyncio.all_tasks(self.loop) if t is not current]
         for task in pending:
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
-        self.loop.stop()
 
-    def _start_shutdown(self, timeout):
-        if not self._stopping:
-            self._stopping = True
-            self._shutdown_task = self.loop.create_task(self._shutdown(timeout))
-
-    def stop(self, no_assert: bool = False, timeout=None):
-        assert no_assert or self._thread is not None, "SMTP daemon not running"
-        if timeout is None:
-            timeout = SHUTDOWN_TIMEOUT
-        if self._thread is not None:
-            self.loop.call_soon_threadsafe(self._start_shutdown, timeout)
-            self._thread.join()
-            self._thread = None
-        self._cleanup()
+    def stop(self, no_assert: bool = False):
+        if self.server is not None:
+            try:
+                asyncio.run_coroutine_threadsafe(self._drain(), self.loop).result()
+            finally:
+                super().stop(no_assert=no_assert)
+        else:
+            super().stop(no_assert=no_assert)
 
 
 def main():
+    signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
     logging.basicConfig(
         level=os.environ.get("BRIDGE_LOG_LEVEL", "INFO"),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
         stream=sys.stdout,
     )
+    if signal.sigpending() & _STOP_SIGNALS:
+        signal.sigwait(_STOP_SIGNALS)
+        LOG.info("stopping")
+        return
     handler = BridgeHandler()
     if not handler.chain:
         LOG.error("no relay API keys configured — refusing to start")
         sys.exit(1)
+    controller = _Controller(
+        handler,
+        hostname=LISTEN_HOST,
+        port=LISTEN_PORT,
+        data_size_limit=MAX_MESSAGE_SIZE,
+    )
+    controller.start()
     LOG.info(
         "mail-bridge listening on %s:%d (allowed clients: %s); relay chain: %s; "
         "MS-routing=%s (relay=%s)",
@@ -1030,27 +1047,21 @@ def main():
         "on" if handler.ms_routing_enabled else "off",
         handler.ms_routing_name,
     )
-    controller = _Controller(
-        handler,
-        hostname=LISTEN_HOST,
-        port=LISTEN_PORT,
-        data_size_limit=MAX_MESSAGE_SIZE,
-    )
-    # SIGTERM (what a container runtime or service manager sends to stop) and Ctrl-C both end the program with exit 0,
-    # so it can run as /bin/cmlr-outbound-bridge without a wrapper. They are blocked before the controller starts and
-    # taken from the queue afterwards: one that arrives while it starts waits instead of breaking off the start.
-    # The controller has its own event loop in a thread of its own, which inherits the block.
-    stop_signals = {signal.SIGTERM, signal.SIGINT}
-    signal.pthread_sigmask(signal.SIG_BLOCK, stop_signals)
-    controller.start()
-    signal.sigwait(stop_signals)
+    signal.sigwait(_STOP_SIGNALS)
     LOG.info("stopping")
+    # One daemon timer bounds the whole stop (including wait_closed, gather and join).
+    deadline = threading.Timer(SHUTDOWN_TIMEOUT, os._exit, args=(1,))
+    deadline.daemon = True
+    deadline.start()
     # A second signal ends the process at once; a handler calling os._exit
     # works even as PID 1 in a container, where the kernel ignores SIG_DFL.
-    for sig in stop_signals:
+    for sig in _STOP_SIGNALS:
         signal.signal(sig, lambda signum, _frame: os._exit(128 + signum))
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, stop_signals)
-    controller.stop()
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
+    try:
+        controller.stop()
+    finally:
+        deadline.cancel()
 
 
 if __name__ == "__main__":
