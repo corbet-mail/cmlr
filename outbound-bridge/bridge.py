@@ -57,10 +57,13 @@ import os
 import re
 import sys
 import threading
+import time
 from email import policy
 from email.utils import getaddresses, parseaddr
 
 _STOPPING = threading.Event()
+# time.monotonic() at which a stop kills the process; None while it runs
+_stop_ends_at = None
 
 import httpx
 from aiosmtpd.controller import Controller
@@ -902,11 +905,24 @@ class BridgeHandler:
             LOG.info("stopping; deferring delivery")
             return "421 4.3.2 shutting down, try again later"
 
-        async def _check_stopping(event_name, _info):
+        limit = None
+
+        async def _trace(event_name, _info):
+            if event_name.endswith(".receive_response_headers.complete") and limit is not None:
+                # The provider has the mail and has answered. Giving up on the rest of the answer now would
+                # send the mail a second time through the next relay, so the body gets time of its own, but
+                # none past the end of a stop.
+                until = asyncio.get_running_loop().time() + HTTP_TIMEOUT
+                if _stop_ends_at is not None:
+                    left = _stop_ends_at - time.monotonic() - 1
+                    until = min(until, asyncio.get_running_loop().time() + left)
+                limit.reschedule(max(until, limit.when()))
             if (
                 event_name
                 in (
                     "connection.connect_tcp.started",
+                    # the name is looked up inside connect_tcp: a stop during the lookup is seen here
+                    "connection.connect_tcp.complete",
                     "http11.send_request_headers.started",
                     "http2.send_request_headers.started",
                 )
@@ -915,7 +931,7 @@ class BridgeHandler:
                 raise _Stopping
 
         async def _attach_trace(request):
-            request.extensions["trace"] = _check_stopping
+            request.extensions["trace"] = _trace
 
         async with httpx.AsyncClient(
             timeout=None,
@@ -943,7 +959,7 @@ class BridgeHandler:
                     LOG.info("stopping; deferring delivery")
                     return "421 4.3.2 shutting down, try again later"
                 try:
-                    async with asyncio.timeout(HTTP_TIMEOUT):
+                    async with asyncio.timeout(HTTP_TIMEOUT) as limit:
                         ok, detail = await fn(client, m)
                 except _Stopping:
                     LOG.info("stopping; deferring delivery")
@@ -1030,20 +1046,27 @@ class _Controller(Controller):
 
 
 def _begin_shutdown():
+    global _stop_ends_at
+    _stop_ends_at = time.monotonic() + SHUTDOWN_TIMEOUT
     _STOPPING.set()
     # Daemon timer stays armed through interpreter exit so a stalled executor thread cannot hang shutdown.
     deadline = threading.Timer(SHUTDOWN_TIMEOUT, os._exit, args=(1,))
     deadline.daemon = True
     deadline.start()
-    # A second signal ends the process at once; a handler calling os._exit
-    # works even as PID 1 in a container, where the kernel ignores SIG_DFL.
-    for sig in _STOP_SIGNALS:
-        signal.signal(sig, lambda signum, _frame: os._exit(128 + signum))
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
-    LOG.info("stopping")
+
+
+def _watch_signals():
+    # A thread of its own: the main thread may hang in a log line (a full stdout pipe) and would never look.
+    # The stop signals stay blocked in every thread, so only this one receives them, also as PID 1.
+    signal.sigwait(_STOP_SIGNALS)
+    _begin_shutdown()
+    # a second signal ends the process at once
+    os._exit(128 + signal.sigwait(_STOP_SIGNALS))
 
 
 def main():
+    global _stop_ends_at
+    _stop_ends_at = None
     _STOPPING.clear()
     signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
     logging.basicConfig(
@@ -1052,9 +1075,8 @@ def main():
         stream=sys.stdout,
     )
     if signal.sigpending() & _STOP_SIGNALS:
-        signal.sigwait(_STOP_SIGNALS)
-        _begin_shutdown()
         return
+    threading.Thread(target=_watch_signals, name="signals", daemon=True).start()
     handler = BridgeHandler()
     if not handler.chain:
         LOG.error("no relay API keys configured — refusing to start")
@@ -1076,8 +1098,8 @@ def main():
         "on" if handler.ms_routing_enabled else "off",
         handler.ms_routing_name,
     )
-    signal.sigwait(_STOP_SIGNALS)
-    _begin_shutdown()
+    _STOPPING.wait()
+    LOG.info("stopping")
     controller.stop()
 
 

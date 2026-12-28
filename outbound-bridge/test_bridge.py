@@ -1717,6 +1717,89 @@ class SigtermTest(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_a_slow_answer_body_does_not_send_the_mail_again(self):
+        calls = []
+
+        class SlowHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                calls.append(1)
+                time.sleep(0.3)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.flush()
+                    time.sleep(0.4)
+                    self.wfile.write(b"{}")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, format, *args):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        httpd = Server(("127.0.0.1", 0), SlowHandler)
+        provider_port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        url = f"http://provider.example:{provider_port}/send"
+        port = self._free_port()
+        env = self._base_env(port)
+        env["BRIDGE_HTTP_TIMEOUT"] = "0.5"
+        env["BRIDGE_SHUTDOWN_TIMEOUT"] = "2.0"
+        program = (
+            "import socket, time, bridge\n"
+            f"PROVIDER_URL = {url!r}\n"
+            "orig_gai = socket.getaddrinfo\n"
+            "def slow_gai(host, port_arg, *a, **kw):\n"
+            "    if host in ('provider.example', b'provider.example'):\n"
+            "        return orig_gai('127.0.0.1', port_arg, *a, **kw)\n"
+            "    return orig_gai(host, port_arg, *a, **kw)\n"
+            "socket.getaddrinfo = slow_gai\n"
+            "async def fake_send(client, m):\n"
+            "    r = await client.post(PROVIDER_URL, json=m)\n"
+            "    return (r.status_code == 200, f'fake {r.status_code}')\n"
+            "bridge.RELAY_REGISTRY['resend'] = (fake_send, 'fictional-key')\n"
+            "bridge.main()\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", program],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=env,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+            stderr=subprocess.PIPE,
+        )
+        sock = None
+        try:
+            self._wait_ready(proc)
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            self._send_smtp_data(sock)
+            reply = self._read_smtp_reply(sock)
+            self.assertTrue(reply.startswith(b"250"), reply)
+            self.assertEqual(len(calls), 1)
+            proc.send_signal(signal.SIGTERM)
+            code = proc.wait(timeout=5)
+            stderr = proc.stderr.read().decode(errors="replace")
+            self.assertEqual(code, 0, stderr)
+            self.assertNotIn("Traceback", stderr)
+        finally:
+            if sock is not None:
+                sock.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+            httpd.shutdown()
+            httpd.server_close()
+
     def test_socket_accepted_just_before_close_ends_cleanly(self):
         port = self._free_port()
         program = (
@@ -1764,6 +1847,44 @@ class SigtermTest(unittest.TestCase):
                 proc.wait()
             proc.stdout.close()
             proc.stderr.close()
+
+    def test_a_stdout_that_is_full_from_the_start_does_not_outlive_a_stop(self):
+        port = self._free_port()
+        env = self._base_env(port)
+        env["BRIDGE_SHUTDOWN_TIMEOUT"] = "0.5"
+        r_fd, w_fd = os.pipe()
+        os.set_blocking(w_fd, False)
+        for filler in (b"x" * 65536, b"x"):
+            try:
+                while True:
+                    os.write(w_fd, filler)
+            except BlockingIOError:
+                pass
+        os.set_blocking(w_fd, True)
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "bridge.py")],
+            env=env,
+            stdout=w_fd,
+            stderr=subprocess.DEVNULL,
+        )
+        os.close(w_fd)
+        try:
+            until = time.monotonic() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                    break
+                except OSError:
+                    self.assertLess(time.monotonic(), until, "the bridge never listened")
+                    time.sleep(0.05)
+            time.sleep(0.2)  # now it hangs in the line that says it listens
+            proc.send_signal(signal.SIGTERM)
+            self.assertEqual(proc.wait(timeout=5), 1)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(r_fd)
 
     def test_full_stdout_pipe_still_arms_deadline_and_second_signal(self):
         cases = (
