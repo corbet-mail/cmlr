@@ -57,13 +57,10 @@ import os
 import re
 import sys
 import threading
-import time
 from email import policy
 from email.utils import getaddresses, parseaddr
 
 _STOPPING = threading.Event()
-# time.monotonic() at which a stop kills the process; None while it runs
-_stop_ends_at = None
 
 import httpx
 from aiosmtpd.controller import Controller
@@ -905,18 +902,7 @@ class BridgeHandler:
             LOG.info("stopping; deferring delivery")
             return "421 4.3.2 shutting down, try again later"
 
-        limit = None
-
         async def _trace(event_name, _info):
-            if event_name.endswith(".receive_response_headers.complete") and limit is not None:
-                # The provider has the mail and has answered. Giving up on the rest of the answer now would
-                # send the mail a second time through the next relay, so the body gets time of its own, but
-                # none past the end of a stop.
-                until = asyncio.get_running_loop().time() + HTTP_TIMEOUT
-                if _stop_ends_at is not None:
-                    left = _stop_ends_at - time.monotonic() - 1
-                    until = min(until, asyncio.get_running_loop().time() + left)
-                limit.reschedule(max(until, limit.when()))
             if (
                 event_name
                 in (
@@ -934,7 +920,7 @@ class BridgeHandler:
             request.extensions["trace"] = _trace
 
         async with httpx.AsyncClient(
-            timeout=None,
+            timeout=HTTP_TIMEOUT,  # per phase; a stop has its own end (_watch_signals)
             event_hooks={"request": [_attach_trace]},
         ) as client:
             # Microsoft-hosted recipients deliver best through the
@@ -959,8 +945,7 @@ class BridgeHandler:
                     LOG.info("stopping; deferring delivery")
                     return "421 4.3.2 shutting down, try again later"
                 try:
-                    async with asyncio.timeout(HTTP_TIMEOUT) as limit:
-                        ok, detail = await fn(client, m)
+                    ok, detail = await fn(client, m)
                 except _Stopping:
                     LOG.info("stopping; deferring delivery")
                     return "421 4.3.2 shutting down, try again later"
@@ -1045,28 +1030,18 @@ class _Controller(Controller):
             super().stop(no_assert=no_assert)
 
 
-def _begin_shutdown():
-    global _stop_ends_at
-    _stop_ends_at = time.monotonic() + SHUTDOWN_TIMEOUT
-    _STOPPING.set()
-    # Daemon timer stays armed through interpreter exit so a stalled executor thread cannot hang shutdown.
-    deadline = threading.Timer(SHUTDOWN_TIMEOUT, os._exit, args=(1,))
-    deadline.daemon = True
-    deadline.start()
-
-
 def _watch_signals():
     # A thread of its own: the main thread may hang in a log line (a full stdout pipe) and would never look.
     # The stop signals stay blocked in every thread, so only this one receives them, also as PID 1.
     signal.sigwait(_STOP_SIGNALS)
-    _begin_shutdown()
-    # a second signal ends the process at once
-    os._exit(128 + signal.sigwait(_STOP_SIGNALS))
+    _STOPPING.set()
+    # This thread is also the deadline, so a stop needs no new thread. It outlives a stalled worker thread that
+    # Python waits for at exit. A second signal ends the process at once.
+    again = signal.sigtimedwait(_STOP_SIGNALS, SHUTDOWN_TIMEOUT)
+    os._exit(1 if again is None else 128 + again.si_signo)
 
 
 def main():
-    global _stop_ends_at
-    _stop_ends_at = None
     _STOPPING.clear()
     signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
     logging.basicConfig(

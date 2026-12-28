@@ -1639,84 +1639,6 @@ class SigtermTest(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
-    def test_provider_call_has_one_total_timeout_across_phases(self):
-        class SlowHandler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                if length:
-                    self.rfile.read(length)
-                time.sleep(0.35)
-                try:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", "2")
-                    self.end_headers()
-                    self.wfile.write(b"{}")
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, format, *args):
-                pass
-
-        class Server(http.server.ThreadingHTTPServer):
-            allow_reuse_address = True
-            daemon_threads = True
-
-        httpd = Server(("127.0.0.1", 0), SlowHandler)
-        provider_port = httpd.server_address[1]
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        url = f"http://provider.example:{provider_port}/send"
-        port = self._free_port()
-        env = self._base_env(port)
-        env["BRIDGE_HTTP_TIMEOUT"] = "0.5"
-        env["BRIDGE_SHUTDOWN_TIMEOUT"] = "2.0"
-        program = (
-            "import socket, time, bridge\n"
-            f"PROVIDER_URL = {url!r}\n"
-            "orig_gai = socket.getaddrinfo\n"
-            "def slow_gai(host, port_arg, *a, **kw):\n"
-            "    if host in ('provider.example', b'provider.example'):\n"
-            "        time.sleep(0.35)\n"
-            "        return orig_gai('127.0.0.1', port_arg, *a, **kw)\n"
-            "    return orig_gai(host, port_arg, *a, **kw)\n"
-            "socket.getaddrinfo = slow_gai\n"
-            "async def fake_send(client, m):\n"
-            "    r = await client.post(PROVIDER_URL, json=m)\n"
-            "    return (r.status_code == 200, f'fake {r.status_code}')\n"
-            "bridge.RELAY_REGISTRY['resend'] = (fake_send, 'fictional-key')\n"
-            "bridge.main()\n"
-        )
-        proc = subprocess.Popen(
-            [sys.executable, "-c", program],
-            cwd=os.path.dirname(os.path.abspath(__file__)),
-            env=env,
-            stdout=subprocess.PIPE,
-            bufsize=0,
-            stderr=subprocess.PIPE,
-        )
-        sock = None
-        try:
-            self._wait_ready(proc)
-            sock = socket.create_connection(("127.0.0.1", port), timeout=5)
-            self._send_smtp_data(sock)
-            reply = self._read_smtp_reply(sock)
-            self.assertTrue(reply.startswith(b"451"), reply)
-            proc.send_signal(signal.SIGTERM)
-            code = proc.wait(timeout=5)
-            stderr = proc.stderr.read().decode(errors="replace")
-            self.assertEqual(code, 0, stderr)
-            self.assertNotIn("Traceback", stderr)
-        finally:
-            if sock is not None:
-                sock.close()
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-            proc.stdout.close()
-            proc.stderr.close()
-            httpd.shutdown()
-            httpd.server_close()
-
     def test_a_slow_answer_body_does_not_send_the_mail_again(self):
         calls = []
 
@@ -1734,7 +1656,10 @@ class SigtermTest(unittest.TestCase):
                     self.end_headers()
                     self.wfile.flush()
                     time.sleep(0.4)
-                    self.wfile.write(b"{}")
+                    self.wfile.write(b"{")
+                    self.wfile.flush()
+                    time.sleep(0.4)
+                    self.wfile.write(b"}")
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
@@ -1759,6 +1684,7 @@ class SigtermTest(unittest.TestCase):
             "orig_gai = socket.getaddrinfo\n"
             "def slow_gai(host, port_arg, *a, **kw):\n"
             "    if host in ('provider.example', b'provider.example'):\n"
+            "        time.sleep(0.4)\n"
             "        return orig_gai('127.0.0.1', port_arg, *a, **kw)\n"
             "    return orig_gai(host, port_arg, *a, **kw)\n"
             "socket.getaddrinfo = slow_gai\n"
