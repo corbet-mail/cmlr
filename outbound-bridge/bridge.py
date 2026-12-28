@@ -1051,7 +1051,12 @@ def main():
     )
     if signal.sigpending() & _STOP_SIGNALS:
         return
-    threading.Thread(target=_watch_signals, name="signals", daemon=True).start()
+    try:
+        threading.Thread(target=_watch_signals, name="signals", daemon=True).start()
+    except RuntimeError:
+        # No thread to be had: nobody would hear a stop. Leave at once and without a word (stderr may be full);
+        # nothing listens yet, so no mail is touched, and the platform starts the program again.
+        os._exit(1)
     handler = BridgeHandler()
     if not handler.chain:
         LOG.error("no relay API keys configured — refusing to start")
