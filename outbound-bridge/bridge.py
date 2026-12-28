@@ -60,6 +60,8 @@ import threading
 from email import policy
 from email.utils import getaddresses, parseaddr
 
+_STOPPING = threading.Event()
+
 import httpx
 from aiosmtpd.controller import Controller
 from aiosmtpd.smtp import SMTP
@@ -830,8 +832,6 @@ class _Stopping(Exception):
 # SMTP handler
 # --------------------------------------------------------------------------
 class BridgeHandler:
-    stopping = False
-
     def __init__(self):
         self.chain = build_chain()
 
@@ -886,7 +886,7 @@ class BridgeHandler:
 
         if hasattr(server, "mark_delivering"):
             server.mark_delivering()
-        if self.stopping:
+        if _STOPPING.is_set():
             return "421 4.3.2 shutting down, try again later"
 
         try:
@@ -898,13 +898,28 @@ class BridgeHandler:
         if not m["from_email"] or not m["rcpts"]:
             return "550 5.1.0 missing sender or recipient"
 
-        async def _block_if_stopping(_request):
-            if self.stopping:
+        if _STOPPING.is_set():
+            LOG.info("stopping; deferring delivery")
+            return "421 4.3.2 shutting down, try again later"
+
+        async def _check_stopping(event_name, _info):
+            if (
+                event_name
+                in (
+                    "connection.connect_tcp.started",
+                    "http11.send_request_headers.started",
+                    "http2.send_request_headers.started",
+                )
+                and _STOPPING.is_set()
+            ):
                 raise _Stopping
 
+        async def _attach_trace(request):
+            request.extensions["trace"] = _check_stopping
+
         async with httpx.AsyncClient(
-            timeout=HTTP_TIMEOUT,
-            event_hooks={"request": [_block_if_stopping]},
+            timeout=None,
+            event_hooks={"request": [_attach_trace]},
         ) as client:
             # Microsoft-hosted recipients deliver best through the
             # MS-routing relay's reputation: route them there first, still
@@ -924,16 +939,17 @@ class BridgeHandler:
                 ]
             last = "no relay configured"
             for name, fn in chain:
-                if self.stopping:
+                if _STOPPING.is_set():
                     LOG.info("stopping; deferring delivery")
                     return "421 4.3.2 shutting down, try again later"
                 try:
-                    ok, detail = await fn(client, m)
+                    async with asyncio.timeout(HTTP_TIMEOUT):
+                        ok, detail = await fn(client, m)
                 except _Stopping:
                     LOG.info("stopping; deferring delivery")
                     return "421 4.3.2 shutting down, try again later"
                 except Exception as exc:  # noqa: BLE001
-                    ok, detail = False, f"{name} exception: {exc}"
+                    ok, detail = False, f"{name} exception: {exc or type(exc).__name__}"
                 if ok:
                     LOG.info("delivered via %s: %s -> %s", name, redact(m["from_email"]), redact_list(m["rcpts"]))
                     return f"250 2.0.0 accepted via {name}"
@@ -952,7 +968,7 @@ class _SMTP(SMTP):
     def connection_made(self, transport):
         super().connection_made(transport)
         self._controller._transports.add(transport)
-        if self._controller._stopping:
+        if _STOPPING.is_set():
             transport.abort()
 
     def connection_lost(self, error):
@@ -970,16 +986,15 @@ class _SMTP(SMTP):
             await super().smtp_DATA(arg)
         finally:
             self._controller._delivering.discard(transport)
-            if self._controller._stopping and self.transport is not None:
+            if _STOPPING.is_set() and self.transport is not None:
                 self.transport.close()
-        if self._controller._stopping:
+        if _STOPPING.is_set():
             raise asyncio.CancelledError
 
 
 class _Controller(Controller):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._stopping = False
         self._transports = set()
         self._delivering = set()
 
@@ -987,8 +1002,7 @@ class _Controller(Controller):
         return _SMTP(self.handler, self, **self.SMTP_kwargs)
 
     async def _drain(self):
-        self._stopping = True
-        self.handler.stopping = True
+        _STOPPING.set()
         server = self.server
         if server is not None:
             server.close()
@@ -1015,7 +1029,22 @@ class _Controller(Controller):
             super().stop(no_assert=no_assert)
 
 
+def _begin_shutdown():
+    _STOPPING.set()
+    # Daemon timer stays armed through interpreter exit so a stalled executor thread cannot hang shutdown.
+    deadline = threading.Timer(SHUTDOWN_TIMEOUT, os._exit, args=(1,))
+    deadline.daemon = True
+    deadline.start()
+    # A second signal ends the process at once; a handler calling os._exit
+    # works even as PID 1 in a container, where the kernel ignores SIG_DFL.
+    for sig in _STOP_SIGNALS:
+        signal.signal(sig, lambda signum, _frame: os._exit(128 + signum))
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
+    LOG.info("stopping")
+
+
 def main():
+    _STOPPING.clear()
     signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
     logging.basicConfig(
         level=os.environ.get("BRIDGE_LOG_LEVEL", "INFO"),
@@ -1024,7 +1053,7 @@ def main():
     )
     if signal.sigpending() & _STOP_SIGNALS:
         signal.sigwait(_STOP_SIGNALS)
-        LOG.info("stopping")
+        _begin_shutdown()
         return
     handler = BridgeHandler()
     if not handler.chain:
@@ -1048,20 +1077,8 @@ def main():
         handler.ms_routing_name,
     )
     signal.sigwait(_STOP_SIGNALS)
-    LOG.info("stopping")
-    # One daemon timer bounds the whole stop (including wait_closed, gather and join).
-    deadline = threading.Timer(SHUTDOWN_TIMEOUT, os._exit, args=(1,))
-    deadline.daemon = True
-    deadline.start()
-    # A second signal ends the process at once; a handler calling os._exit
-    # works even as PID 1 in a container, where the kernel ignores SIG_DFL.
-    for sig in _STOP_SIGNALS:
-        signal.signal(sig, lambda signum, _frame: os._exit(128 + signum))
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, _STOP_SIGNALS)
-    try:
-        controller.stop()
-    finally:
-        deadline.cancel()
+    _begin_shutdown()
+    controller.stop()
 
 
 if __name__ == "__main__":
