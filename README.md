@@ -14,7 +14,7 @@ that reaches them best, and allows adding a provider without the mail server kno
 
 Each directory has its own offline unit tests (`test_bridge.py`).
 
-Deployed through [nixmail-corbet-ch](https://forge.corbet.ch/corbet-nix/nixmail-corbet-ch),
+Deployed through [nixmail](https://git.corbet.ch/corbet-nix/nixmail),
 which owns the NixOS modules and consumes this repo as a flake input. The history of both
 directories was extracted from that repository.
 
