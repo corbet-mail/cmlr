@@ -12,6 +12,10 @@ Two small mail glue daemons for a self-hosted mail server:
 
 Neither keeps a queue: a message stays with the sender until the next hop has answered for it.
 
+A mail that arrives twice is better than one that never arrives. After an answer that is unclear (late, cut off, not
+what the provider's documentation calls success) the outbound bridge asks the next provider, although the first may
+have accepted the message. Only a clear success counts, recipient by recipient.
+
 Each is here twice while deployments switch: the Rust programs (`src/outbound/`, `src/inbound/`), which take the same
 settings, and the Python programs they replace (`outbound-bridge/`, `inbound-bridge/`).
 
@@ -61,7 +65,7 @@ cargo test -- --ignored                      # the five-minute session limit
 ```
 
 With `CMLR_PYTHON` naming a Python that has `httpx` and `aiosmtpd`, the cases run against the Python programs too and
-both must answer alike; [docs/cases.md](docs/cases.md) says where each case of the Python programs' own tests is in
+both must answer alike where no difference is named; [docs/cases.md](docs/cases.md) says where each case of the Python programs' own tests is in
 Rust, and [docs/differences.md](docs/differences.md) where the answers are not the same. The Python programs' own
 tests and their Nix packages: `nix flake check`.
 

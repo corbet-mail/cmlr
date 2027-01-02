@@ -1,25 +1,81 @@
-//! One LMTP transaction, with the outcomes of Python's `smtplib.LMTP`.
+//! One LMTP transaction, with the outcomes of Python's `smtplib.LMTP`, bounded in time and in what is read.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use cmlr::mime::header::addresses;
-use cmlr::pyrepr::bytes_repr;
 
 use crate::Config;
 use crate::spool::Spool;
 
 const LINE_LIMIT: u64 = 8192;
+/// Everything the server says in one transaction.
+const MAX_SAID: usize = 64 * 1024;
+/// A transaction, from the name lookup to the last answer, takes no more than this many times the timeout.
+const TIMEOUTS: u32 = 3;
 
-trait Stream: Read + Write {}
-impl<T: Read + Write> Stream for T {}
+trait Socket: Read + Write + Send {
+    /// Each single read and write waits no longer than this.
+    fn limit(&self, wait: Duration) -> io::Result<()>;
+}
 
-/// What Python raised: its message.
+macro_rules! socket {
+    ($($stream:ty),*) => {$(
+        impl Socket for $stream {
+            fn limit(&self, wait: Duration) -> io::Result<()> {
+                self.set_read_timeout(Some(wait))?;
+                self.set_write_timeout(Some(wait))
+            }
+        }
+    )*};
+}
+socket!(TcpStream, UnixStream);
+
+/// A stream whose every read and write ends with the transaction's time.
+struct Bounded {
+    socket: Box<dyn Socket>,
+    each: Duration,
+    end: Instant,
+}
+
+impl Bounded {
+    fn arm(&self) -> io::Result<()> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.socket.limit(left.min(self.each))
+    }
+}
+
+impl Read for Bounded {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.arm()?;
+        self.socket.read(buffer)
+    }
+}
+
+impl Write for Bounded {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.arm()?;
+        self.socket.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+/// Why no answer was had: never any text of the server's.
 type Failure = String;
 
 struct Client {
-    stream: BufReader<Box<dyn Stream>>,
+    stream: BufReader<Bounded>,
+    /// How much more the server may say.
+    left: usize,
 }
 
 fn disconnected(error: &io::Error) -> Failure {
@@ -43,72 +99,94 @@ fn connect_error(error: &io::Error) -> Failure {
     }
 }
 
-fn open(config: &Config) -> io::Result<Box<dyn Stream>> {
-    let timeout = Some(config.lmtp_timeout).filter(|t| !t.is_zero());
-    if config.lmtp_host.starts_with('/') {
-        let stream = UnixStream::connect(&config.lmtp_host)?;
-        stream.set_read_timeout(timeout)?;
-        stream.set_write_timeout(timeout)?;
-        return Ok(Box::new(stream));
+fn open(host: &str, port: u16, wait: Duration) -> io::Result<Box<dyn Socket>> {
+    if host.starts_with('/') {
+        return Ok(Box::new(UnixStream::connect(host)?));
     }
     let mut last = io::Error::other("getaddrinfo returns an empty list");
-    for address in (config.lmtp_host.as_str(), config.lmtp_port).to_socket_addrs()? {
-        let connected = match timeout {
-            Some(timeout) => TcpStream::connect_timeout(&address, timeout),
-            None => TcpStream::connect(address),
-        };
-        match connected {
-            Ok(stream) => {
-                stream.set_read_timeout(timeout)?;
-                stream.set_write_timeout(timeout)?;
-                return Ok(Box::new(stream));
-            }
+    for address in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, wait) {
+            Ok(stream) => return Ok(Box::new(stream)),
             Err(error) => last = error,
         }
     }
     Err(last)
 }
 
+/// A reply is taken only whole: lines that end, with one code of three digits, "-" before a line that follows.
+struct Reply {
+    code: u16,
+    /// The first line's text.
+    text: Vec<u8>,
+}
+
 impl Client {
     fn connect(config: &Config) -> Result<Self, Failure> {
-        let stream = open(config).map_err(|e| connect_error(&e))?;
+        let wait = config.lmtp_timeout;
+        let end = Instant::now() + wait * TIMEOUTS;
+        // A thread of its own: looking the name up, and connecting to a socket file, have no limit of their own.
+        let (done, opened) = mpsc::channel();
+        let (host, port) = (config.lmtp_host.clone(), config.lmtp_port);
+        std::thread::Builder::new()
+            .spawn(move || done.send(open(&host, port, wait)))
+            .map_err(|e| connect_error(&e))?;
+        let socket = opened
+            .recv_timeout(wait)
+            .map_err(|_| "timed out".to_string())?
+            .map_err(|e| connect_error(&e))?;
+        let stream = Bounded {
+            socket,
+            each: wait,
+            end,
+        };
         let mut client = Client {
             stream: BufReader::new(stream),
+            left: MAX_SAID,
         };
-        let (code, message) = client.reply()?;
-        if code != 220 {
-            return Err(format!("({code}, {})", bytes_repr(&message)));
+        let greeting = client.reply()?;
+        if greeting.code != 220 {
+            return Err(format!("greeting {}", greeting.code));
         }
         Ok(client)
     }
 
-    /// The code and text of a reply; -1 for a line that starts with no number.
-    fn reply(&mut self) -> Result<(i32, Vec<u8>), Failure> {
-        let mut text: Vec<Vec<u8>> = Vec::new();
+    fn reply(&mut self) -> Result<Reply, Failure> {
+        let mut first: Option<Reply> = None;
         loop {
             let mut line = Vec::new();
             (&mut self.stream)
                 .take(LINE_LIMIT + 1)
                 .read_until(b'\n', &mut line)
                 .map_err(|e| disconnected(&e))?;
-            if line.is_empty() {
+            if line.len() as u64 > LINE_LIMIT || line.len() > self.left {
+                return Err("reply too long".into());
+            }
+            self.left -= line.len();
+            // A line that does not end was cut off: it says nothing.
+            let Some(line) = line.strip_suffix(b"\n") else {
                 return Err("Connection unexpectedly closed".into());
-            }
-            if line.len() as u64 > LINE_LIMIT {
-                return Err("(500, 'Line too long.')".into());
-            }
-            let rest = line.get(4..).unwrap_or_default();
-            let rest: &[u8] = rest.trim_ascii();
-            text.push(rest.to_vec());
-            let code = std::str::from_utf8(&line[..line.len().min(3)])
-                .ok()
-                .and_then(|c| c.trim().parse::<i32>().ok());
-            match code {
-                None => return Ok((-1, text.join(&b"\n"[..]))),
-                Some(code) if line.get(3) != Some(&b'-') => {
-                    return Ok((code, text.join(&b"\n"[..])));
-                }
+            };
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let bad = || "not an LMTP reply".to_string();
+            let (digits, rest) = line.split_at_checked(3).ok_or_else(bad)?;
+            let code = (digits.iter().all(u8::is_ascii_digit) && matches!(digits[0], b'2'..=b'5'))
+                .then(|| digits.iter().fold(0, |n, d| n * 10 + u16::from(d - b'0')))
+                .ok_or_else(bad)?;
+            let more = match rest.first() {
+                None | Some(b' ') => false,
+                Some(b'-') => true,
+                Some(_) => return Err(bad()),
+            };
+            match &first {
+                Some(first) if first.code != code => return Err(bad()),
                 Some(_) => {}
+                None => {
+                    let text = rest.get(1..).unwrap_or_default().to_vec();
+                    first = Some(Reply { code, text });
+                }
+            }
+            if !more {
+                return first.ok_or_else(bad);
             }
         }
     }
@@ -121,15 +199,12 @@ impl Client {
             .map_err(|_| "Server not connected".to_string())
     }
 
-    fn command(&mut self, command: &str) -> Result<(i32, Vec<u8>), Failure> {
+    fn command(&mut self, command: &str) -> Result<Reply, Failure> {
         if command.contains(['\r', '\n']) {
             return Err("command and arguments contain prohibited newline characters".into());
         }
-        if let Some((position, c)) = command.chars().enumerate().find(|(_, c)| !c.is_ascii()) {
-            return Err(format!(
-                "'ascii' codec can't encode character '\\x{:02x}' in position {position}: ordinal not in range(128)",
-                c as u32
-            ));
+        if !command.is_ascii() {
+            return Err("a non-ASCII address".into());
         }
         self.send(format!("{command}\r\n").as_bytes())?;
         self.reply()
@@ -177,14 +252,40 @@ fn quoted(address: &str) -> String {
 pub struct Outcome {
     pub ok: bool,
     pub tempfail: bool,
+    /// The stage and the code, with the server's enhanced status code; its words are not passed on, as they may name
+    /// people.
     pub detail: String,
 }
 
-fn refusal(stage: &str, code: i32, message: &[u8], tempfail: bool) -> Outcome {
+/// "5.1.1" at the start of a reply's text, if it is there.
+fn enhanced(text: &[u8]) -> Option<&str> {
+    let word = text.split(|&b| b == b' ').next()?;
+    let parts: Vec<&[u8]> = word.split(|&b| b == b'.').collect();
+    let digits = |p: &&[u8]| (1..=3).contains(&p.len()) && p.iter().all(u8::is_ascii_digit);
+    (parts.len() == 3 && parts.iter().all(digits))
+        .then(|| std::str::from_utf8(word).ok())
+        .flatten()
+}
+
+fn outcome(stage: &str, reply: &Reply, ok: bool, tempfail: bool) -> Outcome {
+    let code = reply.code;
+    let detail = match enhanced(&reply.text) {
+        Some(status) => format!("{stage} {code} {status}"),
+        None => format!("{stage} {code}"),
+    };
     Outcome {
-        ok: false,
+        ok,
         tempfail,
-        detail: format!("{stage} {code} {}", bytes_repr(message)),
+        detail,
+    }
+}
+
+/// Only a 2xx carries on, only a 5xx refuses for good, a 4xx is "later"; anything else is no answer to the command.
+fn refused(stage: &str, reply: Reply) -> Result<Option<Outcome>, Failure> {
+    match reply.code {
+        200..300 => Ok(None),
+        400.. => Ok(Some(outcome(stage, &reply, false, reply.code < 500))),
+        code => Err(format!("{stage} {code}")),
     }
 }
 
@@ -195,34 +296,32 @@ fn transaction(
     rcpt: &str,
     message: &Spool,
 ) -> Result<Outcome, Failure> {
-    let (code, text) = client.command(&format!("LHLO {}", config.lhlo_name))?;
-    if code >= 400 {
+    let hello = client.command(&format!("LHLO {}", config.lhlo_name))?;
+    if let Some(mut no) = refused("LHLO", hello)? {
         // A greeting says nothing about the message: always worth another try.
-        return Ok(refusal("LHLO", code, &text, true));
+        no.tempfail = true;
+        return Ok(no);
     }
-    let (code, text) = client.command(&format!("mail from:{}", quoted(mail_from)))?;
-    if code >= 400 {
-        return Ok(refusal("MAIL", code, &text, code < 500));
+    let from = client.command(&format!("mail from:{}", quoted(mail_from)))?;
+    if let Some(no) = refused("MAIL", from)? {
+        return Ok(no);
     }
-    let (code, text) = client.command(&format!("rcpt to:{}", quoted(rcpt)))?;
-    if code >= 400 {
-        return Ok(refusal("RCPT", code, &text, code < 500));
+    let to = client.command(&format!("rcpt to:{}", quoted(rcpt)))?;
+    if let Some(no) = refused("RCPT", to)? {
+        return Ok(no);
     }
     // A refusal of DATA itself, a 5xx too, ends in "try again": the server has not seen the message yet, so it says
     // nothing about it, and giving the message up would bounce mail over the state of the server.
-    let (code, text) = client.command("data")?;
-    if code != 354 {
-        return Err(format!("({code}, {})", bytes_repr(&text)));
+    let data = client.command("data")?;
+    if data.code != 354 {
+        return Err(format!("data {}", data.code));
     }
     client.body(message)?;
-    let (code, text) = client.reply()?;
-    // Only a 2xx says it is stored. Anything but a clear refusal, a line without a number among it, is tried again.
-    let ok = (200..300).contains(&code);
-    Ok(Outcome {
-        ok,
-        tempfail: !ok && !(500..600).contains(&code),
-        detail: format!("DATA {code} {}", bytes_repr(&text)),
-    })
+    let stored = client.reply()?;
+    // Only a 2xx says it is stored. Anything but a clear refusal is tried again.
+    let ok = (200..300).contains(&stored.code);
+    let tempfail = !ok && !(500..600).contains(&stored.code);
+    Ok(outcome("DATA", &stored, ok, tempfail))
 }
 
 /// One transaction for one recipient: LMTP answers each recipient for itself.
@@ -234,7 +333,7 @@ pub fn deliver(
 ) -> Result<Outcome, Failure> {
     let mut client = Client::connect(config)?;
     let outcome = transaction(&mut client, config, mail_from, rcpt, message);
-    // The answer is in hand; how the connection ends changes nothing.
-    let _ = client.command("quit");
+    // The answer is in hand; the goodbye is not waited for.
+    let _ = client.send(b"quit\r\n");
     outcome
 }

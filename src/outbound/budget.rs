@@ -35,6 +35,10 @@ pub struct Budget {
 /// One message's part, given back when dropped.
 pub struct Hold {
     permit: Option<OwnedSemaphorePermit>,
+    /// Whether `permit` is of the large share.
+    large: bool,
+    /// What was taken on top, for a message longer than its room.
+    more: Option<OwnedSemaphorePermit>,
     /// The bytes it covers.
     pub room: usize,
 }
@@ -69,23 +73,63 @@ impl Budget {
     /// Room for a message that announced this size, if it did; None when none came free in time.
     pub async fn take(&self, announced: Option<usize>) -> Option<Hold> {
         let size = announced.unwrap_or(SMALL).max(LEAST);
-        let permit = if size <= SMALL {
-            acquire(&self.small, kib(size)).await?
-        } else {
+        let large = size > SMALL;
+        let permit = if large {
             acquire(&self.large, kib(size).min(self.whole)).await?
+        } else {
+            acquire(&self.small, kib(size)).await?
         };
         Some(Hold {
             permit: Some(permit),
+            large,
+            more: None,
             room: size.saturating_add(SLACK),
         })
     }
 
     /// For a message that turns out longer than its room: how long it gets is not known, so it takes the whole
-    /// large share. It gives back what it has first, so no two wait for each other.
+    /// large share. What it has stays taken, as the bytes are still held. Two that grow at once may wait for each
+    /// other: the wait ends, and one of them is answered "later".
     pub async fn take_whole(&self, hold: &mut Hold) -> bool {
-        hold.permit = None;
-        hold.permit = acquire(&self.large, self.whole).await;
+        let held = match &hold.permit {
+            Some(permit) if hold.large => u32::try_from(permit.num_permits()).unwrap_or(u32::MAX),
+            _ => 0,
+        };
+        hold.more = acquire(&self.large, self.whole.saturating_sub(held)).await;
         hold.room = usize::MAX;
-        hold.permit.is_some()
+        hold.more.is_some()
+    }
+
+    /// The most to set aside for a message before any of it is there, whatever it announces.
+    pub fn most_ahead(&self) -> usize {
+        self.whole as usize * 1024 + SLACK
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is held stays counted while more is asked for, and when none comes.
+    #[test]
+    fn held_bytes_stay_counted() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let budget = Budget::new(4 << 20);
+            let mut one = budget.take(Some(2 << 20)).await.expect("room");
+            let two = budget.take(Some(3 << 19)).await.expect("room");
+            let free = budget.large.available_permits();
+            assert!(!budget.take_whole(&mut one).await);
+            assert_eq!(budget.large.available_permits(), free);
+            drop(two);
+            assert!(budget.take_whole(&mut one).await);
+            assert_eq!(budget.large.available_permits(), 0);
+            drop(one);
+            assert_eq!(budget.large.available_permits(), 4 << 10);
+        });
     }
 }

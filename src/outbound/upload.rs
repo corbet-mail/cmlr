@@ -2,16 +2,16 @@
 //! whole timeout.
 
 use std::collections::VecDeque;
-use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use cmlr::mime::decode::encode_base64;
 use http_body::{Frame, SizeHint};
-use tokio::sync::oneshot;
+use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until};
 
 use crate::stop::Stop;
@@ -97,13 +97,34 @@ pub struct Upload {
     at: usize,
     /// Bytes still to go out.
     left: u64,
-    started: Option<oneshot::Sender<()>>,
-    finished: Option<oneshot::Sender<()>>,
+    state: Arc<State>,
+}
+
+/// What the call and the connection that sends its body, on a thread of its own, agree on.
+#[derive(Default)]
+struct State {
+    /// IDLE until either a first piece is handed out or the call is given up: one of the two, never both.
+    begun: AtomicU8,
+    /// Told each time a piece is handed out.
+    progress: Notify,
+}
+
+const IDLE: u8 = 0;
+const STARTED: u8 = 1;
+const CANCELLED: u8 = 2;
+
+impl State {
+    /// True when the call is now, or was already, what `wanted` says.
+    fn claim(&self, wanted: u8) -> bool {
+        match self.begun.compare_exchange(IDLE, wanted, SeqCst, SeqCst) {
+            Ok(_) => true,
+            Err(found) => found == wanted,
+        }
+    }
 }
 
 pub struct Progress {
-    started: oneshot::Receiver<()>,
-    finished: oneshot::Receiver<()>,
+    state: Arc<State>,
 }
 
 /// Why a call was given up.
@@ -114,33 +135,28 @@ pub enum Cut {
 }
 
 pub fn upload(pieces: Vec<Piece>) -> (Upload, Progress) {
-    let (started, on_started) = oneshot::channel();
-    let (finished, on_finished) = oneshot::channel();
+    let state = Arc::new(State::default());
     (
         Upload {
             left: pieces.iter().map(|p| p.len() as u64).sum(),
             pieces: pieces.into(),
             at: 0,
-            started: Some(started),
-            finished: Some(finished),
+            state: state.clone(),
         },
-        Progress {
-            started: on_started,
-            finished: on_finished,
-        },
+        Progress { state },
     )
 }
 
 impl http_body::Body for Upload {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = std::io::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         _: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        if let Some(started) = self.started.take() {
-            let _ = started.send(());
+    ) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
+        if !self.state.claim(STARTED) {
+            return Poll::Ready(Some(Err(std::io::Error::other("given up"))));
         }
         let this = &mut *self;
         let chunk = loop {
@@ -154,11 +170,7 @@ impl http_body::Body for Upload {
             this.at = 0;
         };
         this.left -= chunk.as_ref().map_or(0, |c| c.len() as u64);
-        if this.left == 0
-            && let Some(finished) = this.finished.take()
-        {
-            let _ = finished.send(());
-        }
+        this.state.progress.notify_one();
         Poll::Ready(chunk.map(|c| Ok(Frame::data(c))))
     }
 
@@ -168,9 +180,9 @@ impl http_body::Body for Upload {
 }
 
 impl Progress {
-    /// Runs `send`, giving up when connecting and sending the first of the body, sending the rest, or the wait for
-    /// the answer takes longer than `timeout`, or when a stop comes while nothing is sent yet. A call that has
-    /// started is left to end: giving it up would send the message a second time.
+    /// Runs `send`, giving up when `timeout` passes without the next piece of the body being taken, or without the
+    /// answer after the last one, or when a stop comes while nothing is sent yet. A call that has started is left to
+    /// end: giving it up would send the message a second time.
     pub async fn bound<F: Future>(
         self,
         send: F,
@@ -178,33 +190,71 @@ impl Progress {
         stop: &Stop,
     ) -> Result<F::Output, Cut> {
         let mut send = std::pin::pin!(send);
-        let Progress {
-            mut started,
-            mut finished,
-        } = self;
         // Connecting has its own limit of one timeout.
         let mut deadline = Instant::now() + timeout * 2;
-        let (mut wait_start, mut wait_end) = (true, true);
+        let mut stopping = false;
         loop {
             tokio::select! {
                 biased;
                 output = &mut send => return Ok(output),
-                result = &mut started, if wait_start => {
-                    wait_start = false;
-                    if result.is_ok() {
-                        deadline = Instant::now() + timeout;
+                () = self.state.progress.notified() => deadline = Instant::now() + timeout,
+                () = stop.wait(), if !stopping => {
+                    if self.state.claim(CANCELLED) {
+                        return Err(Cut::Stopped);
                     }
+                    stopping = true;
                 }
-                result = &mut finished, if wait_end && !wait_start => {
-                    wait_end = false;
-                    if result.is_ok() {
-                        deadline = Instant::now() + timeout;
-                    }
-                }
-                // After `started`, so that a body that just began to go out counts as started.
-                () = stop.wait(), if wait_start => return Err(Cut::Stopped),
                 () = sleep_until(deadline) => return Err(Cut::TimedOut),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::Waker;
+
+    use http_body::Body;
+
+    use super::*;
+
+    fn next(body: &mut Upload) -> Option<bool> {
+        let mut context = Context::from_waker(Waker::noop());
+        match Pin::new(body).poll_frame(&mut context) {
+            Poll::Ready(frame) => frame.map(|f| f.is_ok()),
+            Poll::Pending => None,
+        }
+    }
+
+    /// The connection sends the body from another thread: once the call was given up for a stop, it gets nothing.
+    #[test]
+    fn nothing_goes_out_after_a_stop_gave_the_call_up() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        let (mut body, progress) = upload(vec![Piece::Plain("message".into())]);
+        let stop = crate::stop::Stop::already();
+        let never = std::future::pending::<()>();
+        let cut = runtime.block_on(progress.bound(never, Duration::from_secs(5), &stop));
+        assert!(matches!(cut, Err(Cut::Stopped)));
+        assert_eq!(next(&mut body), Some(false));
+    }
+
+    /// And a call whose body has begun is not given up.
+    #[test]
+    fn a_call_that_has_begun_is_left_to_end() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        let (mut body, progress) = upload(vec![Piece::Plain("message".into())]);
+        assert_eq!(next(&mut body), Some(true));
+        let stop = crate::stop::Stop::already();
+        let answer = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let end = runtime.block_on(progress.bound(answer, Duration::from_secs(5), &stop));
+        assert!(end.is_ok());
     }
 }

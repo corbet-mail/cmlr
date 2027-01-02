@@ -1,4 +1,6 @@
 //! The providers: what each is sent and what counts as accepted.
+//!
+//! A little over 600 lines because for each provider the request and the reading of its answer belong side by side.
 
 use crate::stop::Stop;
 use crate::upload::{Cut, Piece, upload};
@@ -6,8 +8,8 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::net::SocketAddr;
 
 use bytes::Bytes;
-use cmlr::mime::{Message, Text};
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use cmlr::mime::Message;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap};
 use serde_json::{Map, Value, json};
 
 use crate::config::Config;
@@ -54,6 +56,22 @@ impl Relay {
         }
     }
 
+    /// Its API has no content type for a part, and so no calendar invitation.
+    pub fn takes_calendar(self) -> bool {
+        !matches!(self, Relay::Brevo | Relay::Mailersend)
+    }
+
+    /// A picture in the text, named by its Content-ID.
+    pub fn takes_inlines(self) -> bool {
+        self != Relay::Brevo
+    }
+
+    /// Whether its API takes every kind of part the message has.
+    pub fn carries(self, m: &Message) -> bool {
+        (m.calendar.is_empty() || self.takes_calendar())
+            && (m.inlines.is_empty() || self.takes_inlines())
+    }
+
     fn path(self) -> &'static str {
         match self {
             Relay::Brevo => "/v3/smtp/email",
@@ -64,8 +82,6 @@ impl Relay {
         }
     }
 }
-
-const NOT_SERIALISABLE: &str = "Object of type bytes is not JSON serializable";
 
 /// The large contents of a request. The JSON is written with a marker where each belongs and cut there.
 struct Slots {
@@ -114,14 +130,6 @@ impl Slots {
     }
 }
 
-fn text_of(body: &Option<Text>, slots: &mut Slots) -> Result<Option<Value>, String> {
-    match body {
-        None => Ok(None),
-        Some(Text::Str(s)) => Ok(Some(slots.put(Piece::Escaped(s.clone())))),
-        Some(Text::Bytes(_)) => Err(NOT_SERIALISABLE.into()),
-    }
-}
-
 fn threading(m: &Message) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     if !m.in_reply_to.is_empty() {
@@ -133,11 +141,17 @@ fn threading(m: &Message) -> Vec<(&'static str, String)> {
     out
 }
 
+/// `Name <address>`. A name with a character that means something in an address list is quoted, so that it cannot
+/// become an address of its own.
 fn sender(m: &Message) -> String {
-    if m.from_name.is_empty() {
+    let name = &m.from_name;
+    if name.is_empty() {
         m.from_email.clone()
+    } else if name.contains(|c| "()<>[]:;@\\,.\"".contains(c)) {
+        let quoted = name.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{quoted}\" <{}>", m.from_email)
     } else {
-        format!("{} <{}>", m.from_name, m.from_email)
+        format!("{name} <{}>", m.from_email)
     }
 }
 
@@ -166,8 +180,8 @@ fn strings(list: &[String]) -> Vec<Value> {
     list.iter().map(|r| r.as_str().into()).collect()
 }
 
-/// MailerSend takes no more in `cc` and in `bcc`.
-const MAILERSEND_HIDDEN: usize = 10;
+/// MailerSend takes no more in `cc`.
+const MAILERSEND_CC: usize = 10;
 
 fn mailersend_id_ok(id: &str) -> bool {
     (1..=998).contains(&id.len())
@@ -176,11 +190,12 @@ fn mailersend_id_ok(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.@=<>(~!#$%^&*+)-[]".contains(&b))
 }
 
-/// The request body for one provider. Each of them is told what its API can carry and no more.
-pub fn body(relay: Relay, m: &Message) -> Result<Vec<Piece>, String> {
+/// The request body for one provider. Each of them is told what its API can carry and no more. Whom it goes to is
+/// `to` and `cc` alone: a hidden recipient has a request of their own, as its one `to`.
+pub fn body(relay: Relay, m: &Message, to: &[String], cc: &[String]) -> Result<Vec<Piece>, String> {
     let mut slots = Slots::new();
-    let text = text_of(&m.text, &mut slots)?;
-    let html = text_of(&m.html, &mut slots)?;
+    let text = (m.text.as_ref()).map(|t| slots.put(Piece::Escaped(t.clone())));
+    let html = (m.html.as_ref()).map(|t| slots.put(Piece::Escaped(t.clone())));
     let mut body = Map::new();
     let objects =
         |list: &[String]| -> Vec<Value> { list.iter().map(|r| json!({"email": r})).collect() };
@@ -189,9 +204,8 @@ pub fn body(relay: Relay, m: &Message) -> Result<Vec<Piece>, String> {
         // type field, no cid).
         Relay::Brevo => {
             body.insert("sender".into(), from_object(m));
-            body.insert("to".into(), objects(&m.to).into());
-            put_list(&mut body, "cc", objects(&m.cc));
-            put_list(&mut body, "bcc", objects(&m.bcc));
+            body.insert("to".into(), objects(to).into());
+            put_list(&mut body, "cc", objects(cc));
             body.insert("subject".into(), m.subject.clone().into());
             put(&mut body, "htmlContent", html);
             put(&mut body, "textContent", text);
@@ -210,9 +224,8 @@ pub fn body(relay: Relay, m: &Message) -> Result<Vec<Piece>, String> {
         // Its id fields take a narrower character set than RFC 5322; other ids are left out. No calendar parts.
         Relay::Mailersend => {
             body.insert("from".into(), from_object(m));
-            body.insert("to".into(), objects(&m.to).into());
-            put_list(&mut body, "cc", objects(&m.cc));
-            put_list(&mut body, "bcc", objects(&m.bcc));
+            body.insert("to".into(), objects(to).into());
+            put_list(&mut body, "cc", objects(cc));
             body.insert("subject".into(), m.subject.clone().into());
             put(&mut body, "text", text);
             put(&mut body, "html", html);
@@ -247,9 +260,8 @@ pub fn body(relay: Relay, m: &Message) -> Result<Vec<Piece>, String> {
         }
         Relay::Resend => {
             body.insert("from".into(), sender(m).into());
-            body.insert("to".into(), m.to.clone().into());
-            put_list(&mut body, "cc", strings(&m.cc));
-            put_list(&mut body, "bcc", strings(&m.bcc));
+            body.insert("to".into(), strings(to).into());
+            put_list(&mut body, "cc", strings(cc));
             body.insert("subject".into(), m.subject.clone().into());
             put(&mut body, "text", text);
             put(&mut body, "html", html);
@@ -285,9 +297,8 @@ pub fn body(relay: Relay, m: &Message) -> Result<Vec<Piece>, String> {
             // Otherwise the answer does not say whether the message was sent; the provider has announced to change
             // the default.
             body.insert("fastaccept".into(), false.into());
-            body.insert("to".into(), m.to.clone().into());
-            put_list(&mut body, "cc", strings(&m.cc));
-            put_list(&mut body, "bcc", strings(&m.bcc));
+            body.insert("to".into(), strings(to).into());
+            put_list(&mut body, "cc", strings(cc));
             body.insert("subject".into(), m.subject.clone().into());
             put(&mut body, "text_body", text);
             put(&mut body, "html_body", html);
@@ -320,10 +331,8 @@ pub fn body(relay: Relay, m: &Message) -> Result<Vec<Piece>, String> {
         // The one provider that keeps our Message-ID.
         Relay::Postmark => {
             body.insert("From".into(), sender(m).into());
-            body.insert("To".into(), m.to.join(",").into());
-            for (key, list) in [("Cc", &m.cc), ("Bcc", &m.bcc)] {
-                put(&mut body, key, (!list.is_empty()).then(|| list.join(",")));
-            }
+            body.insert("To".into(), to.join(",").into());
+            put(&mut body, "Cc", (!cc.is_empty()).then(|| cc.join(",")));
             body.insert("Subject".into(), m.subject.clone().into());
             body.insert("MessageStream".into(), "outbound".into());
             put(&mut body, "TextBody", text);
@@ -359,25 +368,83 @@ pub fn body(relay: Relay, m: &Message) -> Result<Vec<Piece>, String> {
     slots.cut(json).ok_or_else(|| "a marker is lost".into())
 }
 
-/// Whether the answer means "accepted".
-fn accepted(relay: Relay, status: u16, answer: &[u8]) -> bool {
-    let field = |path: &[&str]| -> Option<f64> {
-        let mut value: Value = serde_json::from_slice(answer).ok()?;
-        for key in path {
-            value = value.get_mut(key)?.take();
-        }
-        value
-            .as_f64()
-            .or_else(|| value.as_bool().map(|b| f64::from(u8::from(b))))
+/// Who of `rcpts` an answer does not accept. None when it accepts nobody, or does not say who it leaves out: then
+/// everybody is still to be sent to, since a mail twice is better than a mail never. Only the answer the provider
+/// documents for success counts, with the id of what it took.
+fn refused(
+    relay: Relay,
+    status: u16,
+    headers: &HeaderMap,
+    answer: &[u8],
+    rcpts: &[&str],
+) -> Option<Vec<String>> {
+    let json: Value = serde_json::from_slice(answer).unwrap_or_default();
+    let text = |value: &Value| value.as_str().is_some_and(|s| !s.is_empty());
+    let listed = |name: &str| {
+        let mine = |r: &&&str| r.eq_ignore_ascii_case(name);
+        rcpts.iter().find(mine).map(|r| (*r).to_string())
     };
     match relay {
-        Relay::Brevo | Relay::Resend => matches!(status, 200 | 201),
-        // 202 with this warning: every recipient is on the provider's block list and nothing is sent.
+        Relay::Brevo => (matches!(status, 200 | 201)
+            && (text(&json["messageId"])
+                || json["messageIds"]
+                    .as_array()
+                    .is_some_and(|ids| !ids.is_empty() && ids.iter().all(text))))
+        .then(Vec::new),
+        Relay::Resend => (matches!(status, 200 | 201) && text(&json["id"])).then(Vec::new),
+        // 202 and the id of the message. Warnings name the recipients it leaves out; without an id nothing is sent,
+        // and with sending paused nothing is sent either.
         Relay::Mailersend => {
-            matches!(status, 200 | 202) && !answer.windows(16).any(|w| w == b"\"ALL_SUPPRESSED\"")
+            let id = headers.get("x-message-id").is_some_and(|v| !v.is_empty());
+            if status != 202 || !id || headers.contains_key("x-send-paused") {
+                return None;
+            }
+            if answer.trim_ascii().is_empty() {
+                return Some(Vec::new());
+            }
+            let mut left_out = Vec::new();
+            for warning in json["warnings"].as_array()? {
+                if warning["type"] != "SOME_SUPPRESSED" {
+                    return None;
+                }
+                let named = warning["recipients"].as_array()?;
+                if named.is_empty() {
+                    return None;
+                }
+                for one in named {
+                    left_out.push(listed(one["email"].as_str()?)?);
+                }
+            }
+            Some(left_out)
         }
-        Relay::Smtp2go => status == 200 && field(&["data", "succeeded"]).is_some_and(|n| n >= 1.0),
-        Relay::Postmark => status == 200 && field(&["ErrorCode"]) == Some(0.0),
+        // Its count is of messages, not of recipients, and its failures are sentences: any failure means nobody.
+        Relay::Smtp2go => {
+            let data = &json["data"];
+            (status == 200
+                && data["succeeded"].as_u64().is_some_and(|n| n >= 1)
+                && data["failed"].as_u64() == Some(0)
+                && text(&data["email_id"]))
+            .then(Vec::new)
+        }
+        // "OK", or a sentence that names who it will not deliver to.
+        Relay::Postmark => {
+            if status != 200 || json["ErrorCode"].as_i64() != Some(0) || !text(&json["MessageID"]) {
+                return None;
+            }
+            let message = match &json["Message"] {
+                Value::Null => return Some(Vec::new()),
+                message => message.as_str()?.to_ascii_lowercase(),
+            };
+            if message == "ok" {
+                return Some(Vec::new());
+            }
+            let named: Vec<String> = rcpts
+                .iter()
+                .filter(|r| message.contains(&r.to_ascii_lowercase()))
+                .map(|r| (*r).to_string())
+                .collect();
+            (!named.is_empty()).then_some(named)
+        }
     }
 }
 
@@ -392,11 +459,15 @@ fn causes(error: &dyn std::error::Error) -> String {
     out
 }
 
+/// No provider's answer is near this; one that is, is not read to its end.
+const MAX_ANSWER: usize = 256 * 1024;
+
 /// What came of asking one provider.
 pub enum Sent {
+    /// `refused` as the function of that name says; the text of the answer is not kept, as it may name people.
     Answer {
-        accepted: bool,
-        detail: String,
+        status: u16,
+        refused: Option<Vec<String>>,
     },
     /// Not asked, because the program is stopping.
     Stopped,
@@ -411,12 +482,21 @@ pub fn check_client() -> Result<(), String> {
         .map_err(|e| causes(&e))
 }
 
-/// One send; Err for what the Python program raised.
-pub async fn send(config: &Config, relay: Relay, m: &Message, stop: &Stop) -> Result<Sent, String> {
-    if relay == Relay::Mailersend && m.cc.len().max(m.bcc.len()) > MAILERSEND_HIDDEN {
+/// One request to one provider, for `to` and `cc`; Err when no answer came. `once` is the key under which the same
+/// request counts once at a provider that knows such a key.
+pub async fn send(
+    config: &Config,
+    relay: Relay,
+    m: &Message,
+    to: &[String],
+    cc: &[String],
+    once: Option<&str>,
+    stop: &Stop,
+) -> Result<Sent, String> {
+    if relay == Relay::Mailersend && cc.len() > MAILERSEND_CC {
         return Ok(Sent::Answer {
-            accepted: false,
-            detail: "mailersend: too many cc or bcc recipients".into(),
+            status: 422,
+            refused: None,
         });
     }
     let host = relay.host();
@@ -425,7 +505,7 @@ pub async fn send(config: &Config, relay: Relay, m: &Message, stop: &Stop) -> Re
         Relay::Smtp2go | Relay::Postmark => crate::nat64::resolve(&config.nat64, host).await?,
         _ => None,
     };
-    let body = body(relay, m)?;
+    let body = body(relay, m, to, cc)?;
 
     let mut builder = reqwest::Client::builder()
         .connect_timeout(config.timeout)
@@ -455,6 +535,10 @@ pub async fn send(config: &Config, relay: Relay, m: &Message, stop: &Stop) -> Re
             .header("X-Postmark-Server-Token", key)
             .header(ACCEPT, "application/json"),
     };
+    let request = match once {
+        Some(once) if relay == Relay::Resend => request.header("Idempotency-Key", once),
+        _ => request,
+    };
     let (body, progress) = upload(body);
     // The NAT64 lookup above may have taken seconds.
     if stop.requested() {
@@ -467,19 +551,32 @@ pub async fn send(config: &Config, relay: Relay, m: &Message, stop: &Stop) -> Re
         Err(Cut::TimedOut) => return Err("timed out".into()),
     };
     let status = response.status().as_u16();
-    let mut answer = Vec::new();
-    loop {
-        match tokio::time::timeout(config.timeout, response.chunk()).await {
-            Err(_) => return Err("timed out".into()),
-            Ok(Err(error)) => return Err(causes(&error)),
-            Ok(Ok(Some(chunk))) => answer.extend_from_slice(&chunk),
-            Ok(Ok(None)) => break,
+    let headers = response.headers().clone();
+    // The whole answer within a few timeouts, however it trickles: each piece has one, as an answer that is merely
+    // slow stands for a mail that was sent, and giving it up would send it again.
+    let read = async {
+        let mut answer = Vec::new();
+        loop {
+            let piece = tokio::time::timeout(config.timeout, response.chunk())
+                .await
+                .map_err(|_| "timed out".to_string())?;
+            let Some(chunk) = piece.map_err(|e| causes(&e))? else {
+                break;
+            };
+            if answer.len() + chunk.len() > MAX_ANSWER {
+                return Err("the answer is too long".to_string());
+            }
+            answer.extend_from_slice(&chunk);
         }
-    }
-    let start: String = String::from_utf8_lossy(&answer).chars().take(200).collect();
+        Ok(answer)
+    };
+    let answer = tokio::time::timeout(config.timeout * 3, read)
+        .await
+        .map_err(|_| "timed out".to_string())??;
+    let rcpts: Vec<&str> = to.iter().chain(cc).map(String::as_str).collect();
     Ok(Sent::Answer {
-        accepted: accepted(relay, status, &answer),
-        detail: format!("{} {status}: {start}", relay.name()),
+        status,
+        refused: refused(relay, status, &headers, &answer, &rcpts),
     })
 }
 

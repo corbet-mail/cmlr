@@ -271,8 +271,9 @@ fn headers_of(lines: &mut Lines) -> Result<Headers, String> {
         }
         finish(&mut current, &mut headers);
         if line.starts_with(b"From ") {
-            if number != 0 && number == block.len() - 1 {
-                lines.unread();
+            // Lines like this one at the end of the block are the start of the body, not headers.
+            if number != 0 && block[number..].iter().all(|l| l.starts_with(b"From ")) {
+                lines.pos = line.as_ptr().addr() - lines.data.as_ptr().addr();
                 return Ok(headers);
             }
             continue;
@@ -421,6 +422,27 @@ fn multipart<'a>(
         part.body = Body::Multi(children);
     }
     Ok(())
+}
+
+/// The header block alone, as far as header lines are read, for a message whose body cannot be worked through.
+pub fn head_only(raw: &[u8]) -> Part<'_> {
+    let mut lines = Lines::new(raw);
+    let mut end = 0;
+    let mut count = 0;
+    while let Some(line) = lines.read() {
+        if !is_header_line(line) || count == MAX_HEADER_LINES {
+            break;
+        }
+        count += 1;
+        end = lines.pos;
+    }
+    let mut head = Lines::new(&raw[..end]);
+    Part {
+        headers: headers_of(&mut head).unwrap_or_default(),
+        digest_child: false,
+        source: &[],
+        body: Body::Leaf(&[]),
+    }
 }
 
 pub fn parse(raw: &[u8]) -> Result<Part<'_>, String> {

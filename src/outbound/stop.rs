@@ -20,6 +20,16 @@ impl Stop {
     }
 }
 
+#[cfg(test)]
+impl Stop {
+    /// A stop that has been asked for.
+    pub fn already() -> Self {
+        let (sender, receiver) = watch::channel(true);
+        std::mem::forget(sender);
+        Stop(receiver)
+    }
+}
+
 /// A thread of its own hears the signals and is the deadline too: no thread has to be made at a stop, and a line
 /// hanging in a full pipe holds up neither. After `limit` it ends the program with 1, at a second signal with 128
 /// and its number.
@@ -36,6 +46,7 @@ pub fn watch(signals: Signals, limit: Duration) -> std::io::Result<Stop> {
                 Ok(Some(number)) => 128 + number,
                 _ => 1,
             };
+            cmlr::log::flush();
             std::process::exit(code);
         })?;
     Ok(Stop(stopping))

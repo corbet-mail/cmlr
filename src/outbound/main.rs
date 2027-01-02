@@ -6,6 +6,7 @@
 
 mod budget;
 mod config;
+mod deliver;
 mod nat64;
 mod relay;
 mod smtp;
@@ -18,12 +19,19 @@ use std::time::Duration;
 
 use cmlr::signals::Signals;
 use cmlr::{log, probe};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::stop::Stop;
 
 fn main() -> ExitCode {
+    let code = start();
+    log::flush();
+    code
+}
+
+fn start() -> ExitCode {
     if probe::requested() {
         let host = std::env::var("BRIDGE_HOST").unwrap_or_else(|_| "127.0.0.1".into());
         return probe::run(
@@ -99,15 +107,21 @@ async fn run(config: Arc<config::Config>, stop: Stop) -> ExitCode {
     };
     let name = Arc::new(cmlr::host::fqdn());
     let budget = Arc::new(budget::Budget::new(config.max_size));
+    let delivered = Arc::new(deliver::Delivered::default());
+    let places = Arc::new(Semaphore::new(MAX_SESSIONS));
     // Each session holds a sender: the channel closes when the last one has ended.
     let (open, mut sessions) = mpsc::channel::<()>(1);
     for listener in listeners {
         tokio::spawn(accept(
             listener,
-            config.clone(),
-            budget.clone(),
-            name.clone(),
-            stop.clone(),
+            Shared {
+                config: config.clone(),
+                budget: budget.clone(),
+                name: name.clone(),
+                delivered: delivered.clone(),
+                places: places.clone(),
+                stop: stop.clone(),
+            },
             open.clone(),
         ));
     }
@@ -131,34 +145,48 @@ async fn bind(host: &str, port: u16) -> std::io::Result<Vec<TcpListener>> {
     Ok(listeners)
 }
 
-async fn accept(
-    listener: TcpListener,
+/// The most connections at once: the mail server uses a few.
+const MAX_SESSIONS: usize = 64;
+
+/// What every connection works with.
+struct Shared {
     config: Arc<config::Config>,
     budget: Arc<budget::Budget>,
     name: Arc<String>,
+    delivered: Arc<deliver::Delivered>,
+    places: Arc<Semaphore>,
     stop: Stop,
-    open: mpsc::Sender<()>,
-) {
+}
+
+async fn accept(listener: TcpListener, shared: Shared, open: mpsc::Sender<()>) {
     loop {
         let accepted = tokio::select! {
             // The listener closes with this task: further connections are refused.
-            () = stop.wait() => return,
+            () = shared.stop.wait() => return,
             accepted = listener.accept() => accepted,
         };
         match accepted {
-            Ok((stream, peer)) => {
+            Ok((mut stream, peer)) => {
+                let Ok(place) = shared.places.clone().try_acquire_owned() else {
+                    // A new socket takes a line at once.
+                    let _ = stream
+                        .write_all(b"421 4.3.2 too many connections, try again later\r\n")
+                        .await;
+                    continue;
+                };
                 let session = smtp::session(
                     stream,
                     peer.ip(),
-                    config.clone(),
-                    budget.clone(),
-                    name.clone(),
-                    stop.clone(),
+                    shared.config.clone(),
+                    shared.budget.clone(),
+                    shared.name.clone(),
+                    shared.delivered.clone(),
+                    shared.stop.clone(),
                 );
                 let open = open.clone();
                 tokio::spawn(async move {
                     session.await;
-                    drop(open);
+                    drop((open, place));
                 });
             }
             Err(error) => {

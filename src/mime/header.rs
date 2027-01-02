@@ -190,6 +190,12 @@ fn raw_params(value: &str) -> Vec<RawParam> {
             continue;
         };
         rest = after.trim_start_matches(is_wsp);
+        // Only for these two is a parenthesis sure to be a comment: a file name without quotes may well have one.
+        let commented = matches!(name.as_str(), "boundary" | "charset");
+        while commented && rest.starts_with('(') {
+            rest = rest.split_once(')').map_or("", |(_, after)| after);
+            rest = rest.trim_start_matches(is_wsp);
+        }
         let (value, quoted) = if let Some(body) = rest.strip_prefix('"') {
             let mut value = String::new();
             let mut chars = body.char_indices();
@@ -207,7 +213,8 @@ fn raw_params(value: &str) -> Vec<RawParam> {
             rest = &body[end..];
             (value, true)
         } else {
-            let end = rest.find([' ', '\t', ';']).unwrap_or(rest.len());
+            let ends = |c: char| matches!(c, ' ' | '\t' | ';') || (commented && c == '(');
+            let end = rest.find(ends).unwrap_or(rest.len());
             let value = rest[..end].to_string();
             rest = &rest[end..];
             (value, false)
@@ -241,9 +248,17 @@ fn percent(text: &str) -> Vec<u8> {
 
 pub fn param(value: &str, wanted: &str) -> Option<Param> {
     let params = raw_params(value);
+    // The first that names it decides between the plain form and the extended one.
+    let extended = |name: &str| {
+        name.strip_prefix(wanted)
+            .is_some_and(|t| t.starts_with('*'))
+    };
+    let first = params
+        .iter()
+        .find(|p| p.name == wanted || extended(&p.name))?;
     // Continuations: name*0, name*1*, ...; or one extended value name*.
     let mut pieces: Vec<(u32, bool, &str)> = Vec::new();
-    for p in &params {
+    for p in params.iter().filter(|_| first.name != wanted) {
         let Some(tail) = p
             .name
             .strip_prefix(wanted)
@@ -264,7 +279,10 @@ pub fn param(value: &str, wanted: &str) -> Option<Param> {
         }
     }
     if pieces.is_empty() {
-        let found = params.iter().find(|p| p.name == wanted)?;
+        let found = first;
+        if found.name != wanted {
+            return None;
+        }
         let value = if found.quoted && found.value.contains("=?") {
             unstructured(&found.value)
         } else {
@@ -304,6 +322,8 @@ enum Token {
     Special(char),
 }
 
+const MAX_TOKENS: usize = 100_000;
+
 /// Tokens with a flag "white space or a comment came before"; None for an unterminated quote. A comment that is not
 /// closed ends the value, as Python reads it.
 fn tokens(value: &str) -> Option<Vec<(Token, bool)>> {
@@ -312,6 +332,10 @@ fn tokens(value: &str) -> Option<Vec<(Token, bool)>> {
     let mut chars = value.chars().peekable();
     let mut space = false;
     while let Some(c) = chars.next() {
+        // Each token costs many times the byte it may be; no address list is this long.
+        if out.len() >= MAX_TOKENS {
+            return None;
+        }
         match c {
             ' ' | '\t' | '\r' | '\n' => {
                 space = true;
@@ -371,6 +395,8 @@ fn tokens(value: &str) -> Option<Vec<(Token, bool)>> {
 pub struct Address {
     pub name: String,
     pub addr: String,
+    /// Written as an address, with an "@". Without one the words are only taken for an address.
+    pub spec: bool,
 }
 
 fn is_atext(c: char) -> bool {
@@ -474,10 +500,12 @@ fn mailbox(tokens: &[(Token, bool)]) -> Option<Vec<Address>> {
         let first = Address {
             name: String::new(),
             addr: addr_spec(&tokens[..open])?,
+            spec: true,
         };
         let empty = Address {
             name: String::new(),
             addr: String::new(),
+            spec: false,
         };
         return Some(vec![first, empty]);
     }
@@ -505,18 +533,21 @@ fn single(tokens: &[(Token, bool)]) -> Option<Address> {
         } else {
             addr_spec(inner)?
         };
-        return Some(Address { name, addr });
+        let spec = !addr.is_empty();
+        return Some(Address { name, addr, spec });
     }
     if tokens.iter().any(|t| t.0 == Token::Special('@')) {
         return Some(Address {
             name: String::new(),
             addr: addr_spec(tokens)?,
+            spec: true,
         });
     }
     // Words with no "@" are taken for an address, as Python's lenient reader does.
     Some(Address {
         name: String::new(),
         addr: phrase(tokens)?,
+        spec: false,
     })
 }
 
@@ -538,6 +569,12 @@ pub fn addresses(value: &str) -> Option<Vec<Address>> {
             Some(Token::Special('<')) => angle = true,
             Some(Token::Special('>')) => angle = false,
             Some(Token::Special(':')) if !angle && !group => {
+                // A group has a name of words and dots: an address before the colon is not one.
+                let name = &tokens[start..i];
+                let words = |t: &(Token, bool)| !matches!(t.0, Token::Special(c) if c != '.');
+                if name.is_empty() || !name.iter().all(words) {
+                    return None;
+                }
                 group = true;
                 start = i + 1;
             }
@@ -555,5 +592,6 @@ pub fn addresses(value: &str) -> Option<Vec<Address>> {
             _ => {}
         }
     }
-    Some(out)
+    // A group that is not closed is not one.
+    (!group).then_some(out)
 }

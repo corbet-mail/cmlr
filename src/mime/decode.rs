@@ -112,6 +112,11 @@ fn uudecode(data: &[u8]) -> Option<Vec<u8>> {
     })?;
     let mut out = Vec::new();
     for line in lines {
+        // A line may say more than it carries and is then filled with zeros, up to sixty times its length. A real
+        // file is shorter than its encoding; what is far longer stays as it is, encoded.
+        if out.len() > 2 * data.len() {
+            return None;
+        }
         if line.trim_ascii().is_empty() || line.trim_ascii() == b"end" {
             break;
         }

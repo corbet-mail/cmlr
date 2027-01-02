@@ -1,5 +1,5 @@
 //! The message between the HTTP request and the LMTP transactions: a small one in memory, a larger one in a file
-//! that is unlinked at once. Where no file can be made, it stays in memory.
+//! that is unlinked at once. Where that file cannot be made or written, the message is refused for now.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -39,9 +39,8 @@ impl Spool {
         match self {
             Spool::File(file) => file.write_all(data),
             Spool::Memory(held) => {
-                if held.len() + data.len() > IN_MEMORY
-                    && let Ok(mut file) = temporary()
-                {
+                if held.len() + data.len() > IN_MEMORY {
+                    let mut file = temporary()?;
                     file.write_all(held)?;
                     file.write_all(data)?;
                     *self = Spool::File(file);

@@ -19,13 +19,23 @@ Message-ID: <m1@example.org>\r\n\
 body\r\n\
 ..a line with a leading dot\r\n";
 
-/// The parts of a log line both languages share: an exception's wording is each one's own.
+/// The parts of a log line both languages share. Named difference: of a failed request Python logs the start of the
+/// provider's answer with addresses cut out, the Rust program the status alone. An exception's wording is each one's
+/// own.
 fn comparable(log: Vec<String>) -> Vec<String> {
     log.into_iter()
         .filter(|line| !line.starts_with("INFO mail-bridge listening"))
-        .map(|line| match line.find(" exception: ") {
-            Some(at) => line[..at + " exception".len()].to_string(),
-            None => line,
+        .map(|line| {
+            let cut = [(" failed: ", "failed"), (" last=", "last=")]
+                .iter()
+                .find_map(|(mark, keep)| {
+                    line.find(mark)
+                        .map(|at| at + line[at..].find(keep).unwrap_or(0) + keep.len())
+                });
+            match cut {
+                Some(end) => line[..end].to_string(),
+                None => line,
+            }
         })
         .collect()
 }
@@ -185,9 +195,11 @@ fn o08_to_o11_answers_of_the_first_provider() {
 /// that as sent.
 #[test]
 fn o13_mailersend_suppressed_all_recipients() {
+    // Better than Python, which takes a warning that some are suppressed for success: one that does not name them
+    // counts for nobody.
     for (warning, asked) in [
         ("ALL_SUPPRESSED", &["mailersend", "brevo"][..]),
-        ("SOME_SUPPRESSED", &["mailersend"][..]),
+        ("SOME_SUPPRESSED", &["mailersend", "brevo"][..]),
     ] {
         let providers = Providers::start();
         let answer: &'static str = match warning {
@@ -211,9 +223,9 @@ fn o13_mailersend_suppressed_all_recipients() {
     }
 }
 
-/// MailerSend takes ten in `bcc`; with more the next provider is asked, without a request to it.
+/// MailerSend takes ten in `cc`; with more the next provider is asked, without a request to it.
 #[test]
-fn more_hidden_recipients_than_mailersend_takes() {
+fn more_copies_than_mailersend_takes() {
     for (count, asked) in [(10, "mailersend"), (11, "brevo")] {
         let providers = Providers::start();
         let mut bridge = start(
@@ -221,9 +233,15 @@ fn more_hidden_recipients_than_mailersend_takes() {
             &providers,
             &[("BRIDGE_RELAY_CHAIN", "mailersend,brevo")],
         );
-        let rcpts: Vec<String> = (0..count).map(|i| format!("h{i}@example.net")).collect();
+        let rcpts: Vec<String> = (0..=count).map(|i| format!("h{i}@example.net")).collect();
         let rcpts: Vec<&str> = rcpts.iter().map(String::as_str).collect();
-        let replies = Client::connect(bridge.port).transaction("a@example.org", &rcpts, MESSAGE);
+        let message = format!(
+            "From: a@example.org\r\nTo: {}\r\nCc: {}\r\n\r\nx\r\n",
+            rcpts[0],
+            rcpts[1..].join(",\r\n ")
+        );
+        let replies =
+            Client::connect(bridge.port).transaction("a@example.org", &rcpts, message.as_bytes());
         assert!(
             replies.last().unwrap().starts_with("250"),
             "{count}: {replies:?}"
@@ -256,8 +274,8 @@ fn the_fiftieth_recipient_is_put_off() {
     client.send(MESSAGE);
     client.send(b".\r\n");
     assert!(client.reply().starts_with("250"));
-    let request = providers.received()[0].body.clone();
-    assert_eq!(request["bcc"].as_array().map(Vec::len), Some(49));
+    // All hidden: one request for each.
+    assert_eq!(providers.received().len(), 49);
     assert_eq!(bridge.program.stop(), 0);
 }
 
@@ -358,7 +376,7 @@ fn o20_every_provider_fails() {
 #[test]
 fn every_provider_gets_the_same_request() {
     let message = b"From: =?utf-8?q?J=C3=BCrgen?= <secret.sender@example.org>\r\n\
-To: <secret.rcpt@example.net>\r\nReply-To: team@example.org\r\nSubject: =?utf-8?q?Gr=C3=BC=C3=9Fe?=\r\n\
+To: <secret.rcpt@example.net>\r\nCc: other@example.net\r\nReply-To: team@example.org\r\nSubject: =?utf-8?q?Gr=C3=BC=C3=9Fe?=\r\n\
 Message-ID: <m2@example.org>\r\nIn-Reply-To: <m1@example.org>\r\nReferences: <m0@example.org> <a/b@example.org>\r\n\
 MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n\
 --x\r\nContent-Type: multipart/alternative; boundary=y\r\n\r\n\
@@ -369,7 +387,18 @@ MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n\
 --x\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n\
 --x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename*=utf-8''%C3%A9.pdf\r\n\r\npdf\r\n\
 --x--\r\n";
+    // Named difference: a part these two cannot carry goes along as a file, where Python leaves it out. They are
+    // compared without such parts.
+    let text = String::from_utf8_lossy(message).into_owned();
+    let calendar = "--y\r\nContent-Type: text/calendar; method=request\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
+    let image = "--x\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n";
+    assert!(text.contains(calendar) && text.contains(image));
     for relay in ["brevo", "resend", "mailersend", "smtp2go", "postmark"] {
+        let message = match relay {
+            "brevo" => text.replace(calendar, "").replace(image, ""),
+            "mailersend" => text.replace(calendar, ""),
+            _ => text.clone(),
+        };
         let outcome = both(relay, &[("BRIDGE_RELAY_CHAIN", relay)], &[], |client| {
             client.transaction(
                 "secret.sender@example.org",
@@ -378,7 +407,7 @@ MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n\
                     "other@example.net",
                     "secret.rcpt@example.net",
                 ],
-                message,
+                message.as_bytes(),
             )
         });
         assert_eq!(last(&outcome), format!("250 2.0.0 accepted via {relay}"));
@@ -388,11 +417,14 @@ MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n\
 
 #[test]
 fn o23_microsoft_recipients_take_the_routing_relay_first() {
+    // Both recipients visible: hidden ones the two programs send differently.
+    let text = String::from_utf8_lossy(MESSAGE)
+        .replace("<secret.rcpt@example.net>", "x@example.net, y@Outlook.com");
     let to = |client: &mut Client| {
         client.transaction(
             "secret.sender@example.org",
             &["x@example.net", "y@Outlook.com"],
-            MESSAGE,
+            text.as_bytes(),
         )
     };
     let routed = both(
@@ -563,7 +595,7 @@ fn o06_a_single_part_that_is_not_readable_text() {
         ("application/pdf", "(no text body)"),
         (
             "text/plain; charset=nonsense",
-            "(the text is attached as a file)",
+            "(part of this message could not be read and is attached as a file)",
         ),
     ] {
         let message = format!("From: a@example.org\r\nContent-Type: {header}\r\n\r\nx\r\n");
@@ -812,21 +844,19 @@ fn a_201_from_mailersend_is_not_accepted() {
     assert_eq!(asked, ["mailersend", "brevo"]);
 }
 
-/// A message the reader gives up on is put off, not bounced.
+/// A message the reader gives up on goes along as it came: better than Python, which cannot deliver it ever.
 #[test]
-fn a_message_that_cannot_be_read_is_put_off() {
+fn a_message_that_cannot_be_read_goes_along_whole() {
     let mut message = b"From: a@example.org\r\n".to_vec();
     message.extend("Content-Type: message/rfc822\r\n\r\n".repeat(200).bytes());
     let (replies, asked) = alone(&[], &[], &["b@example.net"], &message);
-    assert!(
-        replies.last().unwrap().starts_with("451 4.3.0"),
-        "{replies:?}"
-    );
-    assert!(asked.is_empty());
+    assert!(replies.last().unwrap().starts_with("250"), "{replies:?}");
+    let attached = &asked[0].body["attachments"][0];
+    assert_eq!(attached["filename"], "original-message.eml");
 }
 
-/// Each part and each header line costs many times what it takes in the message: up to the limit it goes along, and
-/// quickly, beyond it is put off before the memory is taken.
+/// Each part and each header line costs many times what it takes in the message: up to the limit it is taken apart,
+/// beyond it goes along whole, and quickly, before the memory is taken.
 #[test]
 fn very_many_parts_and_header_lines() {
     let head = "From: ada@example.org\r\nSubject: many\r\nMIME-Version: 1.0\r\n";
@@ -837,18 +867,20 @@ fn very_many_parts_and_header_lines() {
         )
     };
     let headers = |n: usize| format!("{head}{}\r\nhi\r\n", "A: b\r\n".repeat(n));
-    for (row, message, expected) in [
-        ("9,000 parts", parts(9_000), "250"),
-        ("10,000 parts", parts(10_000), "451 4.3.0"),
-        ("25 MB of parts", parts(2_500_000), "451 4.3.0"),
-        ("90,000 header lines", headers(90_000), "250"),
-        ("25 MB of header lines", headers(4_000_000), "451 4.3.0"),
+    for (row, message, whole) in [
+        ("9,000 parts", parts(9_000), false),
+        ("10,000 parts", parts(10_000), true),
+        ("25 MB of parts", parts(2_500_000), true),
+        ("90,000 header lines", headers(90_000), false),
+        ("25 MB of header lines", headers(4_000_000), true),
     ] {
         let begun = Instant::now();
         let (replies, asked) = alone(&[], &[], &["b@example.net"], message.as_bytes());
         let reply = replies.last().unwrap();
-        assert!(reply.starts_with(expected), "{row}: {reply}");
-        assert_eq!(asked.len(), usize::from(expected == "250"), "{row}");
+        assert!(reply.starts_with("250"), "{row}: {reply}");
+        assert_eq!(asked.len(), 1, "{row}");
+        let first = &asked[0].body["attachments"][0]["filename"];
+        assert_eq!(first == "original-message.eml", whole, "{row}: {first}");
         assert!(begun.elapsed() < Duration::from_secs(20), "{row}");
     }
 }

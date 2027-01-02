@@ -24,6 +24,8 @@ http-body = "1"
 base64 = "0.22"
 encoding_rs = "0.8"
 regex = "1"
+# Already in the tree for rustls; here for the SHA-256 that names a message.
+ring = "0.17"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
 # ring, not aws-lc: the static musl release does not link with aws-lc.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -31,14 +33,14 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync"] }
 # The system calls the standard library does not offer, without `unsafe` of ours: signals, inotify, the host's names
 # and the local time.
-nix = { version = "0.32", default-features = false, features = ["signal", "poll", "inotify", "hostname", "time"] }
+nix = { version = "0.32", default-features = false, features = ["signal", "poll", "inotify", "hostname"] }
 dns-lookup = "4"
 chrono = { version = "0.4.38", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
-nix = { version = "0.32", default-features = false, features = ["fs"] }
+tokio = { version = "1", features = ["test-util"] }
+nix = { version = "0.32", default-features = false, features = ["fs", "time"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [lints.rust]
 unsafe_code = "forbid"

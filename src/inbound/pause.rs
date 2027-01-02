@@ -5,7 +5,6 @@ use std::io::Read;
 use std::path::Path;
 
 use cmlr::log;
-use cmlr::pyrepr::str_repr;
 use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
 
 fn error_name(kind: std::io::ErrorKind) -> &'static str {
@@ -33,10 +32,8 @@ pub fn state(path: &str) -> Option<String> {
     match text.trim().to_lowercase().as_str() {
         "false" => None,
         "true" => Some("paused".into()),
-        other => {
-            let start: String = other.chars().take(20).collect();
-            Some(format!("switch garbled ({})", str_repr(&start)))
-        }
+        // What is in it is not repeated: it may be a secret put into the wrong file.
+        _ => Some("switch garbled".into()),
     }
 }
 

@@ -3,7 +3,7 @@
 mod common;
 
 use cmlr::mime::decode::charset;
-use cmlr::mime::{Text, parse_message};
+use cmlr::mime::parse_message;
 
 /// The names and texts below are what Python's codecs give for the same bytes.
 const SAMPLES: &[(&str, &[u8], &str)] = &[
@@ -38,10 +38,10 @@ Content-Type: text/plain; charset=\"{name}\"\r\n\r\n"
         )
         .into_bytes();
         raw.extend_from_slice(bytes);
-        let m = parse_message(&raw, "env@example.org", &["r@example.net".into()]).expect("parsed");
+        let m = parse_message(&raw, "env@example.org", &["r@example.net".into()]);
         assert!(m.attachments.is_empty(), "{name}");
         match m.text {
-            Some(Text::Str(body)) => assert_eq!(body.as_str(), *text, "{name}"),
+            Some(body) => assert_eq!(body.as_str(), *text, "{name}"),
             _ => panic!("{name}: no body text"),
         }
         if !name.contains(' ') {

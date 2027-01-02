@@ -286,7 +286,8 @@ fn a_second_signal_ends_it_at_once() {
     }
 }
 
-/// A log nobody reads fills its pipe and the line that says "listening" hangs. The bridge still stops.
+/// A log nobody reads fills its pipe and the line that says "listening" hangs. The bridge still stops; the Rust one,
+/// which waits for no log, as after any other stop.
 #[test]
 fn a_full_log_pipe_holds_up_no_stop() {
     for which in implementations() {
@@ -314,7 +315,7 @@ fn a_full_log_pipe_holds_up_no_stop() {
             }
             assert_eq!(
                 program.wait(Duration::from_secs(10)),
-                Some(code),
+                Some(if which == Which::Rust { 0 } else { code }),
                 "{which:?}: {}",
                 program.text()
             );

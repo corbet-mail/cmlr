@@ -117,6 +117,74 @@ fn without_ports(line: &str) -> String {
     out
 }
 
+/// Named difference: the Python program answers and logs with a dictionary of recipient and the server's own words,
+/// the Rust program with the stage and the code alone. Exception wording is each language's own. Both are brought to
+/// "STAGE code [x.y.z]" or "exc".
+fn named_detail(which: Which, text: &str) -> String {
+    let outcome = |detail: &str| {
+        let mut words = detail.split([' ', '\n']);
+        let stage = words.next().unwrap_or("");
+        let code = words.next().unwrap_or("");
+        let enhanced = words
+            .next()
+            .map(|w| w.trim_start_matches(['b', '\'', '"']))
+            .filter(|w| {
+                w.split('.').count() == 3 && w.bytes().all(|b| b == b'.' || b.is_ascii_digit())
+            });
+        let known =
+            ["LHLO", "MAIL", "RCPT", "DATA"].contains(&stage) && code.parse::<u16>().is_ok();
+        match (known, enhanced) {
+            (true, Some(status)) => format!("{stage} {code} {status}"),
+            (true, None) => format!("{stage} {code}"),
+            _ => "exc".into(),
+        }
+    };
+    // Python says 0 for a length that is a word, and repeats a negative one; the Rust program repeats neither.
+    if text
+        .strip_prefix("bad content length")
+        .is_some_and(|n| matches!(n.trim(), "0" | "-4"))
+    {
+        return "bad content length\n".into();
+    }
+    let starts: &[&str] = &["delivered", "temp failure", "refused", "tempfail"];
+    match which {
+        // Python also repeats what is in a garbled switch.
+        Which::Python if text.contains("switch garbled (") => {
+            let at = text.find("switch garbled (").unwrap_or(0) + "switch garbled".len();
+            format!("{})", &text[..at])
+        }
+        Which::Python => match (
+            text.find('{'),
+            text.find("': ").or_else(|| text.find("\": ")),
+        ) {
+            (Some(open), Some(value)) => {
+                let head = text[..open].trim_end();
+                let colon = if text.ends_with('\n') { ":" } else { "" };
+                let end = if text.ends_with('\n') { "\n" } else { "" };
+                format!("{head}{colon} {}{end}", outcome(&text[value + 4..]))
+            }
+            _ => text.to_string(),
+        },
+        Which::Rust => {
+            let body = text.ends_with('\n');
+            let at = match text.split_once(": ") {
+                Some((head, _)) if body && starts.contains(&head) => Some(head.len() + 2),
+                _ => text
+                    .find(" domains=")
+                    .and_then(|at| text[at + 1..].find(' ').map(|space| at + space + 2))
+                    .filter(|_| !body && !text.contains("paused:") && !text.contains("failed")),
+            };
+            match at {
+                Some(at) => {
+                    let end = if body { "\n" } else { "" };
+                    format!("{}{}{end}", &text[..at], outcome(text[at..].trim_end()))
+                }
+                None => text.to_string(),
+            }
+        }
+    }
+}
+
 /// Exception wording is each language's own.
 fn comparable(text: &str) -> String {
     match text.find("exc ") {
@@ -178,9 +246,15 @@ impl Case<'_> {
                 .log("inbound-bridge")
                 .into_iter()
                 .filter(|l| !l.starts_with("INFO inbound-bridge on"))
+                // Only the Rust program says why it refused a request.
+                .filter(|l| !l.starts_with("WARNING refused a request: "))
                 // Ports differ from run to run.
                 .map(|l| without_ports(&l))
                 .collect();
+            log.iter_mut().for_each(|l| *l = named_detail(which, l));
+            answers
+                .iter_mut()
+                .for_each(|a| a.body = named_detail(which, &a.body));
             if self.exceptions {
                 log.iter_mut().for_each(|l| *l = comparable(l));
                 answers
@@ -228,10 +302,7 @@ fn status(outcome: &Outcome) -> u16 {
 fn i15_stored() {
     let outcome = case("I15").one();
     assert_eq!(status(&outcome), 200);
-    assert_eq!(
-        outcome.answers[0].body,
-        "delivered {'secret.rcpt@example.net': \"DATA 250 b'2.0.0 OK'\"}\n"
-    );
+    assert_eq!(outcome.answers[0].body, "delivered: DATA 250 2.0.0\n");
     assert_eq!(
         outcome.commands,
         [
@@ -362,83 +433,22 @@ fn i08_nothing_listens() {
     assert_eq!(status(&outcome), 421);
 }
 
+/// Better than Python, which gives each its own transaction and one answer for all: our entrance sends one recipient
+/// per request, and more is refused before anything is delivered.
 #[test]
 fn i22_to_i24_several_recipients() {
-    use Say::Reply;
-    let rows: &[(&str, &[Say], u16)] = &[
-        ("I23", &[Reply("550 no"), Reply("451 later")], 421),
-        ("I24", &[Reply("550 no"), Reply("553 no")], 550),
-    ];
-    for (row, says, expected) in rows {
-        let script = [(Step::Rcpt, *says)];
-        let outcome = Case {
-            script: &script,
-            ..case(row)
+    for to in [
+        "<secret.one@example.net>, secret.two@example.net",
+        "a@example.net,a@example.net",
+    ] {
+        let (python, rust) =
+            case("I22").run_apart(|port| vec![send(port, &request(&usual(to), MESSAGE))]);
+        if let Some(python) = python {
+            assert_eq!(status(&python), 200);
         }
-        .run(|port| {
-            vec![send(
-                port,
-                &request(
-                    &usual("<secret.one@example.net>, secret.two@example.net"),
-                    MESSAGE,
-                ),
-            )]
-        });
-        assert_eq!(status(&outcome), *expected, "{row}");
-        assert_eq!(
-            outcome.connections, 2,
-            "{row}: one transaction per recipient"
-        );
+        assert_eq!(status(&rust), 400);
+        assert_eq!(rust.connections, 0);
     }
-    // One refused, one stored: as the Python program, and the refusal is counted in a line of its own.
-    let says = [Say::Reply("550 no"), Say::Usual];
-    let script = [(Step::Rcpt, &says[..])];
-    let (python, mut rust) = Case {
-        script: &script,
-        ..case("I22 one refused")
-    }
-    .run_apart(|port| {
-        vec![send(
-            port,
-            &request(&usual("a@example.net,b@example.net"), MESSAGE),
-        )]
-    });
-    let counted = rust
-        .log
-        .iter()
-        .position(|l| l.starts_with("WARNING refused 1 of 2 recipients "))
-        .expect("the count");
-    rust.log.remove(counted);
-    assert_eq!(status(&rust), 200);
-    if let Some(python) = python {
-        assert_eq!(python, rust);
-    }
-    // One stored, one deferred. The fault: the Python program answers 200, and the sender forgets the message.
-    let says = [Say::Usual, Say::Reply("451 later")];
-    let script = [(Step::Rcpt, &says[..])];
-    let (python, rust) = Case {
-        script: &script,
-        ..case("I22 one deferred")
-    }
-    .run_apart(|port| {
-        vec![send(
-            port,
-            &request(&usual("a@example.net,b@example.net"), MESSAGE),
-        )]
-    });
-    if let Some(python) = python {
-        assert_eq!(status(&python), 200);
-    }
-    assert_eq!(status(&rust), 421);
-    assert_eq!(rust.messages.len(), 1);
-    // The same recipient twice is delivered twice.
-    let outcome = case("I22 twice").run(|port| {
-        vec![send(
-            port,
-            &request(&usual("a@example.net,a@example.net"), MESSAGE),
-        )]
-    });
-    assert_eq!(outcome.messages.len(), 2);
 }
 
 #[test]
@@ -883,6 +893,38 @@ fn i28_a_refused_or_unreachable_back_signal() {
     }
 }
 
+/// 26: the back signal counts as sent with the head of a 2xx; a body that is announced and never comes is not waited
+/// for, where Python reads it until it gives up.
+#[test]
+fn i28_the_head_of_the_answer_is_enough() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+    let url = format!("http://{}/back", listener.local_addr().expect("address"));
+    let held = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("call");
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).expect("read") == 1 {
+            head.push(byte[0]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+            .expect("answer");
+        stream
+    });
+    let lmtp = Lmtp::start();
+    let env = [("INBOUND_BRIDGE_BACK_URL", url.as_str())];
+    let mut bridge = start(Which::Rust, lmtp.port, &env);
+    let _stream = held.join().expect("called");
+    wait_for("the signal counted as sent", || {
+        bridge
+            .program
+            .log("inbound-bridge")
+            .iter()
+            .any(|l| l.contains("back signal sent"))
+    });
+    assert_eq!(bridge.program.stop(), 0);
+}
+
 /// The body of a refused request is not read as the next one: behind a proxy that shares its connections, the hidden
 /// request would swallow the next caller's mail.
 #[test]
@@ -1060,7 +1102,8 @@ fn starting_with_the_switch_off_signals() {
     std::fs::remove_dir_all(&directory).expect("clean up");
 }
 
-/// Without the shared secret, or with an address that is not HTTP, nothing is sent and the bridge serves.
+/// Without the shared secret, or with an address that is not HTTP, nothing is sent. Python serves all the same;
+/// better, the Rust program refuses to start with a setting it could not use.
 #[test]
 fn no_secret_or_a_non_http_url_sends_nothing() {
     let lmtp = Lmtp::start();
@@ -1073,6 +1116,12 @@ fn no_secret_or_a_non_http_url_sends_nothing() {
         ];
         let file = [("INBOUND_BRIDGE_BACK_URL", "file:///etc/hostname")];
         for env in [&open[..], &file[..]] {
+            if which == Which::Rust {
+                let env = environment(lmtp.port, port(), env);
+                let mut program = Program::start(which, "inbound", &env);
+                assert_eq!(program.wait(Duration::from_secs(10)), Some(1));
+                continue;
+            }
             let mut bridge = start(which, lmtp.port, env);
             std::thread::sleep(Duration::from_millis(300));
             assert_eq!(send(bridge.port, &request(&usual(TO), MESSAGE)).status, 200);

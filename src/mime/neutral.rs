@@ -1,4 +1,7 @@
 //! A message as the providers need it: the port of `parse_message`.
+//!
+//! A little over 600 lines because one rule runs through all of it: which part of a message ends up where, so that
+//! none is left out.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -6,14 +9,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use super::header;
-use super::tree::{Part, parse};
-
-/// A body as Python holds it: text, or the bytes of a part that is not text (which no provider request can carry).
-#[derive(Debug, PartialEq)]
-pub enum Text {
-    Str(Arc<String>),
-    Bytes(Vec<u8>),
-}
+use super::tree::{Part, head_only, parse};
+use crate::address::sendable;
 
 #[derive(Debug, PartialEq)]
 pub struct Attachment {
@@ -63,8 +60,9 @@ pub struct Message {
     pub bcc: Vec<String>,
     pub reply_to: Option<String>,
     pub subject: String,
-    pub text: Option<Text>,
-    pub html: Option<Text>,
+    /// None only when there is an `html`.
+    pub text: Option<Arc<String>>,
+    pub html: Option<Arc<String>>,
     pub attachments: Vec<Attachment>,
     pub calendar: Vec<Calendar>,
     pub inlines: Vec<Inline>,
@@ -131,13 +129,18 @@ fn keep(part: &Part, taken: &mut Taken, out: &mut Vec<Attachment>) {
 }
 
 /// The parts no rule has placed, wherever they are nested: a file inside rich text, a second text, a picture without a
-/// Content-ID. Only another form of a text that is sent, and a part with nothing in it, stay behind.
+/// Content-ID. Only another form of a text that is sent, and a nameless part with nothing in it, stay behind.
 fn keep_rest(part: &Part, taken: &mut Taken, out: &mut Vec<Attachment>) {
     if taken.contains(&id(part)) {
         return;
     }
     if part.maintype() != "multipart" || !part.is_multipart() {
-        if !part.payload().trim_ascii().is_empty() || part.maintype() == "message" {
+        // A file someone named or attached is one, however empty.
+        if !part.payload().trim_ascii().is_empty()
+            || part.maintype() == "message"
+            || part.is_attachment()
+            || part.filename().is_some_and(|name| !name.is_empty())
+        {
             keep(part, taken, out);
         }
         return;
@@ -151,7 +154,8 @@ fn keep_rest(part: &Part, taken: &mut Taken, out: &mut Vec<Attachment>) {
                 .any(|i| i.maintype() == "text" && taken.contains(&id(i)))
         });
     for child in part.parts() {
-        if !(forms && child.maintype() == "text" && !child.is_attachment()) {
+        // A form that cannot be read is not the same text over again.
+        if !(forms && child.maintype() == "text" && !child.is_attachment() && !unreadable(child)) {
             keep_rest(child, taken, out);
         }
     }
@@ -240,8 +244,75 @@ fn attachments_of<'a, 'r>(msg: &'a Part<'r>) -> Vec<&'a Part<'r>> {
     out
 }
 
-fn no_body() -> Text {
-    Text::Str(Arc::new("(no text body)".into()))
+/// A provider refuses an empty body: what a message without any text gets.
+const NO_TEXT: &str = "(no text body)";
+/// Said in the body whenever a part goes along as a file because it could not be read.
+const PART_UNREAD: &str = "(part of this message could not be read and is attached as a file)";
+/// Said when nothing could be taken apart and the message goes along whole.
+const ALL_UNREAD: &str = "(this message could not be read and is attached as it arrived)";
+
+/// The message exactly as it came in, for what cannot be taken apart: nothing is lost that way.
+fn original(raw: &[u8]) -> Attachment {
+    Attachment {
+        filename: "original-message.eml".into(),
+        content_type: "message/rfc822".into(),
+        data: Bytes::copy_from_slice(raw),
+    }
+}
+
+/// A multipart that was not split: without a boundary, or with one that never comes.
+fn unsplit(part: &Part) -> bool {
+    part.maintype() == "multipart"
+        && !part.is_multipart()
+        && !part.payload().trim_ascii().is_empty()
+}
+
+/// The parts of this message, without those inside a forwarded one.
+fn own_parts<'b, 'a>(part: &'b Part<'a>, out: &mut Vec<&'b Part<'a>>) {
+    out.push(part);
+    if part.maintype() == "multipart" && part.is_multipart() {
+        for child in part.parts() {
+            own_parts(child, out);
+        }
+    }
+}
+
+/// A text in a character set that is not known.
+fn unreadable(part: &Part) -> bool {
+    part.maintype() == "text"
+        && part.content_type() != "text/calendar"
+        && !part.is_attachment()
+        && part
+            .param("content-type", "charset")
+            .is_some_and(|p| super::decode::charset(&p.collapse(), b"a").is_none())
+}
+
+/// Puts the line under the text, or under the HTML when there is no text.
+fn say(text: &mut Option<Arc<String>>, html: &mut Option<Arc<String>>, line: &str) {
+    match (text.as_mut(), html.as_mut()) {
+        (Some(body), _) if !body.is_empty() => {
+            let body = Arc::make_mut(body);
+            body.push_str("\r\n\r\n");
+            body.push_str(line);
+        }
+        (_, Some(body)) if !body.is_empty() => {
+            let body = Arc::make_mut(body);
+            body.push_str("<p>");
+            body.push_str(line);
+            body.push_str("</p>");
+        }
+        _ => *text = Some(Arc::new(line.into())),
+    }
+}
+
+/// A header value goes into another header: no line break or other control character may go with it.
+fn one_line(text: String) -> String {
+    let bad = |c: char| c.is_control() && c != '\t';
+    if text.contains(bad) {
+        text.replace(bad, " ")
+    } else {
+        text
+    }
 }
 
 fn ical_method(payload: &[u8]) -> Option<String> {
@@ -358,18 +429,20 @@ fn msg_ids(value: Option<String>) -> Vec<String> {
 }
 
 /// The addresses written in every field of that name, in lower case. A field that cannot be read names nobody, so
-/// its recipients stay hidden.
+/// its recipients stay hidden; so does an address that is only somebody's name (`"a@b.test", c@d.test`).
 fn named(msg: &Part, field: &str) -> HashSet<String> {
     msg.header_all(field)
         .filter_map(|value| header::addresses(&value))
         .flatten()
+        .filter(|a| a.spec)
         .map(|a| a.addr.to_lowercase())
         .collect()
 }
 
 /// Splits the envelope recipients into to, cc and bcc: only an address the message itself shows in To or Cc may be
-/// shown, every other one is hidden.
-fn visibility(msg: &Part, rcpts: &[String], sender: &str) -> [Vec<String>; 3] {
+/// shown, every other one is hidden. No address is ever added that the envelope does not have; `to` and `cc` are both
+/// empty when all are hidden.
+fn visibility(msg: &Part, rcpts: &[String]) -> [Vec<String>; 3] {
     let (in_to, in_cc) = (named(msg, "to"), named(msg, "cc"));
     let (mut to, mut cc, mut bcc) = (Vec::new(), Vec::new(), Vec::new());
     for rcpt in rcpts {
@@ -382,106 +455,128 @@ fn visibility(msg: &Part, rcpts: &[String], sender: &str) -> [Vec<String>; 3] {
             bcc.push(rcpt.clone());
         }
     }
+    // Every provider wants a to.
     if to.is_empty() {
-        // Every provider wants a to.
-        if !cc.is_empty() {
-            to = std::mem::take(&mut cc);
-        } else if bcc.len() == 1 {
-            to = std::mem::take(&mut bcc);
-        } else if !bcc.is_empty() {
-            // Several hidden recipients must not see each other: the mail is addressed to its sender.
-            to = vec![sender.to_string()];
-            let sender = sender.to_lowercase();
-            bcc.retain(|r| r.to_lowercase() != sender);
-        }
+        to = std::mem::take(&mut cc);
     }
     [to, cc, bcc]
 }
 
-/// Recipients come from the SMTP envelope (it includes Bcc), everything else from the message. The error is what
-/// makes the bridge defer the message.
-pub fn parse_message(raw: &[u8], mail_from: &str, rcpt_tos: &[String]) -> Result<Message, String> {
-    let msg = parse(raw)?;
+/// Recipients come from the SMTP envelope (it includes Bcc), everything else from the message. A message that cannot
+/// be taken apart keeps its headers and goes along whole, as a file.
+pub fn parse_message(raw: &[u8], mail_from: &str, rcpt_tos: &[String]) -> Message {
+    let (msg, mut whole) = match parse(raw) {
+        Ok(msg) => (msg, false),
+        // Nested too deeply, or more parts or header lines than are worked through.
+        Err(_) => (head_only(raw), true),
+    };
+    whole |= unsplit(&msg);
 
     let from = msg
         .header("from")
         .filter(|v| !header::says_nothing(v) && !header::unstructured(v).is_empty());
     let from = from.unwrap_or_else(|| mail_from.to_string());
+    // One mailbox, written as an address: anything else leaves no sender, and the message is refused.
     let (from_name, from_email) = match header::addresses(&from) {
         Some(mut list) if list.len() == 1 => {
             let a = list.remove(0);
-            (a.name, a.addr)
+            let address = if a.spec && sendable(&a.addr) {
+                a.addr
+            } else {
+                String::new()
+            };
+            (one_line(a.name), address)
         }
         _ => (String::new(), String::new()),
     };
     let reply_to = msg
         .header("reply-to")
         .and_then(|v| header::addresses(&v))
-        .and_then(|list| list.into_iter().map(|a| a.addr).find(|a| !a.is_empty()));
+        .and_then(|list| list.into_iter().find(|a| a.spec && sendable(&a.addr)))
+        .map(|a| a.addr);
 
-    // A body that cannot be decoded is no body, and stays where the walk below finds it.
-    let mut bodies: Vec<&Part> = Vec::new();
-    let mut undecoded = false;
-    let mut body = |wanted: &str| {
-        let mut found = None;
-        find_body(&msg, wanted, &mut found);
-        let part = found?;
-        match content(part) {
-            Ok(Content::Text(text)) => {
-                bodies.push(part);
-                Some(Text::Str(text.into()))
-            }
-            // A character set that is not known: the part goes along as a file.
-            Err(_) => {
-                undecoded = true;
-                None
-            }
-            _ => None,
-        }
-    };
-    let mut text = body("plain");
-    let html = body("html");
+    let mut all = Vec::new();
+    msg.walk(&mut all);
+    // A multipart inside that was not split, a text in a character set that is not known: it goes along as a file, and
+    // the body says so. An empty one has nothing to attach, and what is inside a forwarded message goes along with it.
+    let mut own = Vec::new();
+    own_parts(&msg, &mut own);
+    let part_unread = own
+        .iter()
+        .any(|part| unsplit(part) || (unreadable(part) && !part.payload().trim_ascii().is_empty()));
 
     let mut taken = Taken::new();
-    let (calendar, inlines) = calendar_and_inline(&msg, &bodies, &mut taken);
-    taken.extend(bodies.iter().map(|&b| id(b)));
-
+    let (mut text, mut html, mut calendar, mut inlines) = (None, None, Vec::new(), Vec::new());
     let mut attachments = Vec::new();
-    for part in attachments_of(&msg) {
-        if taken.contains(&id(part)) {
-            continue;
+    if !whole {
+        // A body that cannot be decoded is no body, and stays where the walk below finds it.
+        let mut bodies: Vec<&Part> = Vec::new();
+        let mut body = |wanted: &str| {
+            let mut found = None;
+            find_body(&msg, wanted, &mut found);
+            let part = found?;
+            match content(part) {
+                Ok(Content::Text(text)) => {
+                    bodies.push(part);
+                    Some(Arc::new(text))
+                }
+                _ => None,
+            }
+        };
+        text = body("plain");
+        html = body("html");
+
+        (calendar, inlines) = calendar_and_inline(&msg, &bodies, &mut taken);
+        taken.extend(bodies.iter().map(|&b| id(b)));
+        for part in attachments_of(&msg) {
+            if !taken.contains(&id(part)) {
+                keep(part, &mut taken, &mut attachments);
+            }
         }
-        keep(part, &mut taken, &mut attachments);
-    }
-    if msg.is_multipart() && msg.maintype() == "multipart" {
-        keep_rest(&msg, &mut taken, &mut attachments);
+        if msg.is_multipart() && msg.maintype() == "multipart" {
+            keep_rest(&msg, &mut taken, &mut attachments);
+        }
     }
 
-    let empty = |t: &Option<Text>| t.is_none() || matches!(t, Some(Text::Str(s)) if s.is_empty());
-    if empty(&text) && empty(&html) {
-        // A provider refuses an empty body.
-        let carried = taken.contains(&id(&msg));
-        let none = if undecoded {
-            || Text::Str(Arc::new("(the text is attached as a file)".into()))
-        } else {
-            no_body
-        };
-        text = Some(match (msg.maintype().as_str(), content(&msg)) {
-            ("multipart", _) => none(),
-            ("message", _) => {
+    let empty = |t: &Option<Arc<String>>| t.as_ref().is_none_or(|s| s.is_empty());
+    // A message of one text may be an empty one, and is sent so.
+    let mut as_written = false;
+    // A message that is not text at all goes along as a file, and the body says there is none.
+    if !whole && empty(&text) && empty(&html) && msg.maintype() != "multipart" {
+        match content(&msg) {
+            _ if msg.maintype() == "message" => {
                 let source = msg.source().into_owned();
                 attach(&msg, "message.eml", source, &mut attachments);
-                none()
             }
-            (_, Ok(Content::Text(text))) => Text::Str(text.into()),
-            // Not text: it goes along as a file, and the body says there is none.
+            Ok(Content::Text(decoded)) => {
+                as_written = true;
+                text = Some(Arc::new(decoded));
+            }
             _ => {
-                if !carried {
+                if !taken.contains(&id(&msg)) {
                     keep(&msg, &mut taken, &mut attachments);
                 }
-                none()
             }
-        });
+        }
+    }
+    // Never a sentence standing alone for content: when nothing at all was placed but something is there, all of it
+    // goes along.
+    let nothing = empty(&text)
+        && empty(&html)
+        && attachments.is_empty()
+        && calendar.is_empty()
+        && inlines.is_empty();
+    whole |= nothing && all.iter().any(|p| !p.payload().trim_ascii().is_empty());
+    if whole {
+        // The parts already placed are in it too: once is enough for the provider's size limit.
+        attachments = vec![original(raw)];
+        calendar.clear();
+        inlines.clear();
+        say(&mut text, &mut html, ALL_UNREAD);
+    } else if part_unread {
+        say(&mut text, &mut html, PART_UNREAD);
+    } else if !as_written && empty(&text) && empty(&html) {
+        text = Some(Arc::new(NO_TEXT.into()));
     }
 
     let mut seen = HashSet::new();
@@ -490,19 +585,14 @@ pub fn parse_message(raw: &[u8], mail_from: &str, rcpt_tos: &[String]) -> Result
         .filter(|r| seen.insert(r.as_str()))
         .cloned()
         .collect();
-    let [to, cc, bcc] = visibility(&msg, &rcpts, &from_email);
+    let [to, cc, bcc] = visibility(&msg, &rcpts);
     let first = |name: &str| {
         msg_ids(msg.header(name))
             .into_iter()
             .next()
             .unwrap_or_default()
     };
-    let present = |t: Option<Text>| match t {
-        Some(Text::Str(s)) if s.is_empty() => None,
-        Some(Text::Bytes(b)) if b.is_empty() => None,
-        other => other,
-    };
-    Ok(Message {
+    Message {
         from_email,
         from_name,
         rcpts,
@@ -512,15 +602,15 @@ pub fn parse_message(raw: &[u8], mail_from: &str, rcpt_tos: &[String]) -> Result
         reply_to,
         subject: msg
             .header("subject")
-            .map(|v| header::unstructured(&v))
+            .map(|v| one_line(header::unstructured(&v)))
             .unwrap_or_default(),
-        text: present(text),
-        html: present(html),
+        text: text.filter(|t| !t.is_empty()),
+        html: html.filter(|t| !t.is_empty()),
         attachments,
         calendar,
         inlines,
         message_id: first("message-id"),
         in_reply_to: first("in-reply-to"),
         references: msg_ids(msg.header("references")),
-    })
+    }
 }

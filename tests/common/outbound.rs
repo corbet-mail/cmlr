@@ -53,3 +53,8 @@ pub fn start(which: Which, providers: &Providers, extra: &[(&str, &str)]) -> Bri
     });
     Bridge { program, port }
 }
+
+/// The Rust program, for the rules that are its own.
+pub fn rust(providers: &Providers, extra: &[(&str, &str)]) -> Bridge {
+    start(Which::Rust, providers, extra)
+}

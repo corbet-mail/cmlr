@@ -3,6 +3,8 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
+use cmlr::setting;
+
 use crate::relay::Relay;
 
 pub struct Config {
@@ -34,21 +36,6 @@ fn var(name: &str) -> Option<String> {
 
 fn trimmed(name: &str) -> String {
     var(name).unwrap_or_default().trim().to_string()
-}
-
-fn number<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String> {
-    match var(name) {
-        Some(value) => value
-            .trim()
-            .parse()
-            .map_err(|_| format!("{name} is not a number")),
-        None => Ok(default),
-    }
-}
-
-fn seconds(name: &str, default: f64) -> Result<Duration, String> {
-    Duration::try_from_secs_f64(number(name, default)?)
-        .map_err(|_| format!("{name} is not a duration"))
 }
 
 /// An address, `address/prefix` or `address/netmask`.
@@ -122,20 +109,8 @@ impl Config {
             "POSTMARK_API_KEY",
         ]
         .map(trimmed);
-        let timeout = seconds("BRIDGE_HTTP_TIMEOUT", 30.0)?;
-        let shutdown_timeout = seconds("BRIDGE_SHUTDOWN_TIMEOUT", 35.0)?;
-        let resolvers = var("BRIDGE_NAT64_RESOLVERS")
-            .unwrap_or_else(|| "2a00:1098:2c::1,2a00:1098:2b::1,2a01:4f8:c2c:123f::1".into());
-        let nat64 = resolvers
-            .split(',')
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .map(|r| {
-                r.parse()
-                    .map_err(|_| "BRIDGE_NAT64_RESOLVERS: not an address".to_string())
-            })
-            .collect::<Result<_, _>>()?;
-
+        let timeout = setting::seconds("BRIDGE_HTTP_TIMEOUT", 30.0)?;
+        let shutdown_timeout = setting::seconds("BRIDGE_SHUTDOWN_TIMEOUT", 35.0)?;
         let raw_chain = trimmed("BRIDGE_RELAY_CHAIN");
         let order: Vec<Relay> = if raw_chain.is_empty() {
             DEFAULT_CHAIN.to_vec()
@@ -158,10 +133,13 @@ impl Config {
             }
             names.iter().filter_map(|n| Relay::from_name(n)).collect()
         };
-        let chain = order
-            .into_iter()
-            .filter(|r| !keys[*r as usize].is_empty())
-            .collect();
+        // Each provider once, in the place it is named first.
+        let mut chain: Vec<Relay> = Vec::new();
+        for relay in order {
+            if !keys[relay as usize].is_empty() && !chain.contains(&relay) {
+                chain.push(relay);
+            }
+        }
 
         let ms_name = var("BRIDGE_MS_ROUTING_RELAY")
             .unwrap_or_else(|| "postmark".into())
@@ -170,19 +148,33 @@ impl Config {
         let ms_relay = Relay::from_name(&ms_name).ok_or_else(|| {
             format!("BRIDGE_MS_ROUTING_RELAY names an unknown relay: {ms_name} (known: {KNOWN})")
         })?;
-        let ms_switch = var("BRIDGE_MS_ROUTING_ENABLE")
-            .unwrap_or_else(|| "true".into())
-            .trim()
-            .to_lowercase();
-        let ms_enabled = !matches!(ms_switch.as_str(), "0" | "false" | "no" | "off")
+        let ms_enabled = setting::switch("BRIDGE_MS_ROUTING_ENABLE", true)?
             && !keys[ms_relay as usize].is_empty();
+
+        // The resolvers are read only when a provider that needs them can be asked.
+        let needs_nat64 = |r: &Relay| matches!(r, Relay::Smtp2go | Relay::Postmark);
+        let resolvers = var("BRIDGE_NAT64_RESOLVERS")
+            .unwrap_or_else(|| "2a00:1098:2c::1,2a00:1098:2b::1,2a01:4f8:c2c:123f::1".into());
+        let nat64 = if chain.iter().any(needs_nat64) || (ms_enabled && needs_nat64(&ms_relay)) {
+            resolvers
+                .split(',')
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(|r| {
+                    r.parse()
+                        .map_err(|_| "BRIDGE_NAT64_RESOLVERS: not an address".to_string())
+                })
+                .collect::<Result<_, _>>()?
+        } else {
+            Vec::new()
+        };
 
         Ok(Config {
             host: var("BRIDGE_HOST").unwrap_or_else(|| "127.0.0.1".into()),
-            port: number("BRIDGE_PORT", 2525)?,
+            port: setting::number("BRIDGE_PORT", 2525, 1..=65535)? as u16,
             timeout,
             shutdown_timeout,
-            max_size: number("BRIDGE_MAX_MESSAGE_SIZE", 25 * 1024 * 1024)?,
+            max_size: setting::number("BRIDGE_MAX_MESSAGE_SIZE", 25 << 20, 0..=1 << 30)? as usize,
             allowed: allowed_clients(&var("BRIDGE_ALLOWED_CLIENTS").unwrap_or_default())?,
             nat64,
             chain,

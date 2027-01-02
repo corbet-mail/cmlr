@@ -1,22 +1,24 @@
 //! The SMTP server, answering as `aiosmtpd` answers for the Python bridge.
+//!
+//! Over 600 lines because one session is one state machine: its commands, their syntax and their replies are read and
+//! checked together against the Python server's.
 
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use cmlr::address::sendable;
 use cmlr::log;
-use cmlr::mime::parse_message;
-use cmlr::redact::{redact, redact_list, redact_text};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout_at};
 
 use crate::budget::{BUSY, Budget, Hold};
 use crate::config::Config;
-use crate::relay::{self, Sent};
+use crate::deliver::{Delivered, STOPPING, deliver};
 use crate::stop::Stop;
 
-/// One less than the fewest a provider takes in one request (Postmark and Resend: 50), for the sender in `to`.
+/// Under the fewest a provider takes in one request (Postmark and Resend: 50).
 const MAX_RECIPIENTS: usize = 49;
 const LINE_LIMIT: usize = 1001;
 const COMMAND_LIMIT: usize = 512;
@@ -24,7 +26,6 @@ const COMMAND_LIMIT: usize = 512;
 const MAIL_LIMIT: usize = COMMAND_LIMIT + 36;
 /// Counted from the last command; it also covers the transfer and the delivery.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(300);
-const STOPPING: &str = "421 4.3.2 shutting down, try again later";
 
 /// The connection is over: closed, lost or timed out.
 struct Gone;
@@ -102,7 +103,8 @@ impl Connection {
         const TOO_LONG: &str = "500 Line too long (see RFC5321 4.5.3.1.6)";
         const TOO_MUCH: &str = "552 Error: Too much mail data";
         // Allocated once: a growing buffer is copied, and leaves up to as much again unused.
-        let mut content = Vec::with_capacity(announced.map_or(0, |size| size.min(hold.room)));
+        let ahead = hold.room.min(budget.most_ahead());
+        let mut content = Vec::with_capacity(announced.map_or(0, |size| size.min(ahead)));
         let mut refused: Option<&'static str> = None;
         let mut size = 0;
         // Bytes of the current line that were already dropped for being too long.
@@ -135,7 +137,8 @@ impl Connection {
                     None => Ok(content),
                 });
             }
-            size += dropped + line.len();
+            // The dot the client put before a line that begins with one is not part of the message.
+            size += dropped + line.len() - usize::from(dropped == 0 && line.starts_with(b"."));
             if line.len() - 2 > LINE_LIMIT {
                 refused.get_or_insert(TOO_LONG);
             }
@@ -268,6 +271,9 @@ fn address(text: &str) -> Option<(String, &str)> {
         space = false;
         chars.next();
         if c == '"' {
+            if in_domain {
+                return None;
+            }
             loop {
                 match chars.next()?.1 {
                     '"' => break,
@@ -289,8 +295,8 @@ fn address(text: &str) -> Option<(String, &str)> {
         }
     }
     let mut rest = &rest[end..];
-    if angle && let Some(after) = rest.strip_prefix('>') {
-        rest = after;
+    if angle {
+        rest = rest.strip_prefix('>')?;
     }
     if local.is_empty()
         || domain
@@ -439,6 +445,10 @@ impl Session {
         if address.is_empty() || (!self.extended && !rest.is_empty()) {
             return syntax;
         }
+        // One mailbox with a domain, as a provider can be handed it.
+        if !sendable(&address) {
+            return "553 5.1.3 Error: malformed address".into();
+        }
         match parameters(&rest.to_uppercase()) {
             None => syntax,
             Some(params) if !params.is_empty() => {
@@ -456,81 +466,13 @@ impl Session {
     }
 }
 
-/// The answer to a message that no provider is to be asked for any more.
-fn stopping() -> String {
-    log::line(log::INFO, "stopping; deferring delivery");
-    STOPPING.into()
-}
-
-/// What the message gets once it has arrived: parse it, then the chain until one provider accepts.
-async fn deliver(
-    config: &Config,
-    content: Vec<u8>,
-    mail_from: &str,
-    rcpts: &[String],
-    stop: &Stop,
-) -> String {
-    let m = match parse_message(&content, mail_from, rcpts) {
-        Ok(m) => m,
-        Err(error) => {
-            log::line(log::ERROR, "parse failure");
-            return format!("451 4.3.0 bridge parse error: {error}");
-        }
-    };
-    drop(content);
-    if m.from_email.is_empty() || m.rcpts.is_empty() {
-        return "550 5.1.0 missing sender or recipient".into();
-    }
-    if stop.requested() {
-        return stopping();
-    }
-    let mut chain = config.chain.clone();
-    if config.ms_enabled && relay::any_recipient_microsoft(&m.rcpts) {
-        chain.retain(|r| *r != config.ms_relay);
-        chain.insert(0, config.ms_relay);
-    }
-    let mut last = "no relay configured".to_string();
-    // Returning at the first success is what makes it one provider per message: keep it.
-    for one in chain {
-        if stop.requested() {
-            return stopping();
-        }
-        let name = one.name();
-        let (ok, detail) = match relay::send(config, one, &m, stop).await {
-            Ok(Sent::Answer { accepted, detail }) => (accepted, detail),
-            Ok(Sent::Stopped) => return stopping(),
-            Err(error) => (false, format!("{name} exception: {error}")),
-        };
-        if ok {
-            log::line(
-                log::INFO,
-                &format!(
-                    "delivered via {name}: {} -> {}",
-                    redact(&m.from_email),
-                    redact_list(&m.rcpts)
-                ),
-            );
-            return format!("250 2.0.0 accepted via {name}");
-        }
-        log::line(
-            log::WARNING,
-            &format!("relay {name} failed: {}", redact_text(&detail)),
-        );
-        last = detail;
-    }
-    log::line(
-        log::ERROR,
-        &format!("all relays failed; deferring. last={}", redact_text(&last)),
-    );
-    "451 4.4.0 all relays failed, will retry".into()
-}
-
 pub async fn session(
     stream: TcpStream,
     client: IpAddr,
     config: Arc<Config>,
     budget: Arc<Budget>,
     name: Arc<String>,
+    delivered: Arc<Delivered>,
     stop: Stop,
 ) {
     // Accepted just before the listener closed.
@@ -545,7 +487,7 @@ pub async fn session(
         delivering: false,
     };
     // A lost connection needs nothing: nothing was accepted.
-    let _ = talk(connection, client, &config, &budget, &name).await;
+    let _ = talk(connection, client, &config, &budget, &name, &delivered).await;
 }
 
 async fn talk(
@@ -554,6 +496,7 @@ async fn talk(
     config: &Config,
     budget: &Budget,
     name: &str,
+    delivered: &Delivered,
 ) -> Result<(), Gone> {
     let mut session = Session::default();
     let mut unknown_left = 5;
@@ -609,6 +552,8 @@ async fn talk(
             continue;
         }
         connection.deadline = Instant::now() + SESSION_TIMEOUT;
+        // A message the 250 below ends for good.
+        let mut answered = None;
         let text = arg.filter(|a| !a.is_empty());
         let reply: String = match command.as_str() {
             "HELO" => match text {
@@ -683,15 +628,17 @@ async fn talk(
                         Ok(content) => {
                             let mail_from = session.mail_from.clone().unwrap_or_default();
                             let stop = connection.stop.clone();
-                            connection
-                                .while_connected(deliver(
-                                    config,
-                                    content,
-                                    &mail_from,
-                                    &session.rcpts,
-                                    &stop,
-                                ))
-                                .await?
+                            let work = deliver(
+                                config,
+                                delivered,
+                                content,
+                                &mail_from,
+                                &session.rcpts,
+                                &stop,
+                            );
+                            let (reply, id) = connection.while_connected(work).await?;
+                            answered = id;
+                            reply
                         }
                     };
                     session.reset();
@@ -711,26 +658,23 @@ async fn talk(
                     }
                 },
             },
-            "HELP" => {
-                let syntax = match text.map(str::to_uppercase).as_deref() {
-                    Some("EHLO") => Some("EHLO hostname"),
-                    Some("HELO") => Some("HELO hostname"),
-                    Some("HELP") => Some("HELP [command]"),
-                    Some("NOOP") => Some("NOOP [ignored]"),
-                    Some("QUIT") => Some("QUIT"),
-                    Some("RSET") => Some("RSET"),
-                    Some("VRFY") => Some("VRFY <address>"),
-                    Some("AUTH") => Some("AUTH <mechanism>"),
-                    _ => None,
-                };
-                match syntax {
-                    Some(syntax) => format!("250 Syntax: {syntax}"),
-                    None => format!(
-                        "{} Supported commands: AUTH EHLO HELO HELP MAIL NOOP QUIT RCPT RSET VRFY",
-                        if text.is_some() { 501 } else { 250 }
-                    ),
-                }
-            }
+            "HELP" => match text.map(str::to_uppercase).as_deref() {
+                // These two have more to say after EHLO.
+                Some("MAIL") => session.syntax("250 Syntax: MAIL FROM: <address>"),
+                Some("RCPT") => session.syntax("250 Syntax: RCPT TO: <address>"),
+                Some("AUTH") => "250 Syntax: AUTH <mechanism>".into(),
+                Some("EHLO") => "250 Syntax: EHLO hostname".into(),
+                Some("HELO") => "250 Syntax: HELO hostname".into(),
+                Some("HELP") => "250 Syntax: HELP [command]".into(),
+                Some("NOOP") => "250 Syntax: NOOP [ignored]".into(),
+                Some("QUIT") => "250 Syntax: QUIT".into(),
+                Some("RSET") => "250 Syntax: RSET".into(),
+                Some("VRFY") => "250 Syntax: VRFY <address>".into(),
+                _ => format!(
+                    "{} Supported commands: AUTH EHLO HELO HELP MAIL NOOP QUIT RCPT RSET VRFY",
+                    if text.is_some() { 501 } else { 250 }
+                ),
+            },
             "STARTTLS" => match text {
                 Some(_) => "501 Syntax: STARTTLS".into(),
                 None => "454 TLS not available".into(),
@@ -747,6 +691,9 @@ async fn talk(
             _ => "502 EXPN not implemented".into(),
         };
         connection.push(&reply).await?;
+        if let Some(id) = answered {
+            delivered.forget(&id);
+        }
         connection.delivering = false;
     }
 }

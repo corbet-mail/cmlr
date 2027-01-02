@@ -12,7 +12,7 @@ request. They exit 0 or 1 within two seconds; a program that is stuck does not a
 |---|---|---|
 | `BRIDGE_HOST`, `BRIDGE_PORT` | `127.0.0.1`, `2525` | SMTP listener |
 | `BRIDGE_ALLOWED_CLIENTS` | empty (loopback only) | addresses or networks that may submit |
-| `BRIDGE_HTTP_TIMEOUT` | `30` | seconds for connecting, for sending a request and for the answer, each |
+| `BRIDGE_HTTP_TIMEOUT` | `30` | seconds for connecting, for each step of sending a request and for each piece of the answer; the whole answer has three times that |
 | `BRIDGE_SHUTDOWN_TIMEOUT` | `35` | seconds a stop may take; keep it above the timeout, and the platform's grace period above it |
 | `BRIDGE_MAX_MESSAGE_SIZE` | `26214400` | bytes |
 | `BRIDGE_RELAY_CHAIN` | `brevo,resend,mailersend,smtp2go` | providers in the order they are tried |
@@ -23,6 +23,9 @@ request. They exit 0 or 1 within two seconds; a program that is stuck does not a
 | `BREVO_API_KEY`, `RESEND_API_KEY`, `MAILERSEND_API_KEY`, `SMTP2GO_API_KEY`, `POSTMARK_API_KEY` | | a provider without a key is left out |
 | `HTTPS_PROXY`, `NO_PROXY` | | as usual |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | the system's | the certificate authorities. The program does not start (exit 1) without any: an image needs them (`cacert`) and, unless they lie at the usual place, `SSL_CERT_FILE` naming the bundle |
+
+A value that is not what its variable says ends the program at the start; [differences.md](differences.md) lists the
+forms.
 
 A provider that answers late or breaks off may already have accepted the message; the next provider is asked all the
 same, because a mail that arrives twice is better than one that does not arrive.
@@ -42,11 +45,16 @@ keeps it per thread; start the outbound bridge of such a build with `MALLOC_MMAP
 
 ### Recipients
 
-A provider is given as `to` and `cc` only the envelope recipients that the message's To and Cc headers name; every
-other one goes into `bcc`. With only Cc recipients visible they are the `to`; with one hidden recipient alone it is the
-`to`; with several hidden ones alone the sender is the `to`. One transaction takes 49 recipients and answers the
-next `452 4.5.3`, so that the sender hands the rest over separately. MailerSend takes at most 10 in `cc` and in `bcc`;
-beyond that the next provider is asked.
+The envelope recipients that the message's To and Cc headers name are sent in one request, as `to` and `cc`, so that an
+answer to all reaches all; with only Cc recipients visible they are the `to`. Every other one is hidden and gets a
+request of their own, as its one `to`. An address that is not in the envelope is never added.
+
+A recipient counts as accepted only by a provider's documented success. Who was not goes to the next provider, alone,
+in the same transaction. Who was is remembered for two days, by a digest of the message, so that a second offer of the
+same message asks only for the rest.
+
+One transaction takes 49 recipients and answers the next `452 4.5.3`, so that the sender hands the rest over
+separately. MailerSend takes at most 10 visible copies; beyond that the next provider is asked.
 
 ### Memory
 
@@ -55,8 +63,11 @@ Messages over 1 MiB share one message at `BRIDGE_MAX_MESSAGE_SIZE` between them,
 have 8 MiB of their own beside that and do not wait for large ones. A message that finds no room within 30 seconds is
 answered `451 4.3.2` before its data is sent, so the sender keeps it and offers it again. A sender that announces no
 size is counted as it goes, and one past 1 MiB takes the whole share for large messages. With the default limit the
-process stays under 150 MiB; a higher limit raises that by about three times the difference. A message of more
-than 10,000 parts or 100,000 header lines is put off with `451 4.3.0`: each costs many times what it takes in the message.
+process stays under 150 MiB; a higher limit raises that by about three times the difference. A message of more than
+10,000 parts or 100,000 header lines is not taken apart, as each costs many times what it takes in the message: it goes
+along whole, as a file.
+
+64 sessions at once; one more is answered `421 4.3.2`.
 
 ## Inbound bridge
 
@@ -72,3 +83,7 @@ than 10,000 parts or 100,000 header lines is put off with `451 4.3.0`: each cost
 | `INBOUND_BRIDGE_BACK_URL` | empty (off) | posted to when delivery resumes |
 | `INBOUND_BRIDGE_LOG_LEVEL` | `INFO` | |
 | `LMTP_HOST`, `LMTP_PORT`, `LMTP_LHLO_NAME` | `127.0.0.1`, `24`, the host's name | the mail server |
+
+Each request delivers to one recipient. 64 connections at once; one more is answered `421`. A connection that is idle,
+or has not sent its headers, is cut after 60 seconds; a body has 11 minutes. One delivery over LMTP has three times
+`INBOUND_BRIDGE_LMTP_TIMEOUT`.

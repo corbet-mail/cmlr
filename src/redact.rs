@@ -1,14 +1,12 @@
-//! Addresses are personal data and logs leave the machine: a log line carries at most the domain of an address.
+//! Addresses are personal data and logs leave the machine: a log line carries at most the domain of an address, and
+//! never text that somebody else wrote.
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-use regex::{Captures, Regex};
+use regex::Regex;
 
 static DOMAIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9.-]+").expect("pattern"));
-// The local part is anything up to whitespace or a delimiter, so a non-ASCII local part goes whole.
-static EMAIL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"[^\s<>()\[\]{},;:"@]+@[A-Za-z0-9.-]+"#).expect("pattern"));
 
 /// The domain of one envelope address, lowercased, or "?" if it has none.
 pub fn redact(addr: &str) -> String {
@@ -44,13 +42,6 @@ pub fn redact_list<S: AsRef<str>>(addrs: &[S]) -> String {
     format!("n={} domains={}", addrs.len(), domains.join(","))
 }
 
-/// Replaces any address inside free text (a server's reply) by its domain.
-pub fn redact_text(text: &str) -> String {
-    EMAIL
-        .replace_all(text, |m: &Captures| redact(&m[0]))
-        .into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,23 +65,5 @@ mod tests {
         let list = ["a@Example.org", "b@example.net", "c@EXAMPLE.org"];
         assert_eq!(redact_list(&list), "n=3 domains=example.net,example.org");
         assert_eq!(redact_list::<&str>(&[]), "n=0 domains=");
-    }
-
-    #[test]
-    fn embedded_addresses_in_free_text_are_redacted() {
-        assert_eq!(
-            redact_text("550 rejected for secret.person@example.org"),
-            "550 rejected for example.org"
-        );
-        let text = redact_text("{'secret.person@example.org': '550 no such user'}");
-        assert!(!text.contains("secret.person"), "{text}");
-        assert!(text.contains("example.org"), "{text}");
-    }
-
-    #[test]
-    fn a_non_ascii_local_part_goes_whole() {
-        let text = redact_text("550 5.1.1 <jörg.müller@example.org>: no such user");
-        assert!(!text.contains("jö") && !text.contains("müller"), "{text}");
-        assert!(text.contains("example.org"), "{text}");
     }
 }

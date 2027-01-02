@@ -8,5 +8,5 @@ mod neutral;
 mod tables;
 mod tree;
 
-pub use neutral::{Attachment, Calendar, Inline, Message, Text, parse_message};
+pub use neutral::{Attachment, Calendar, Inline, Message, parse_message};
 pub use tree::{Body, Part, parse};

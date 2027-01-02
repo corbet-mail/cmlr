@@ -6,19 +6,12 @@ mod common;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use cmlr::mime::{Message, Text, parse_message};
+use cmlr::mime::{Message, parse_message};
 use serde_json::{Value, json};
 
-fn shown(message: Result<Message, String>) -> Value {
-    let m = match message {
-        Ok(m) => m,
-        Err(why) => return json!({"error": true, "why": why}),
-    };
-    let body = |t: Option<Text>| match t {
-        Some(Text::Str(s)) => Value::from(s.as_str()),
-        Some(Text::Bytes(b)) => json!({"bytes": cmlr::mime::decode::encode_base64(&b)}),
-        None => Value::Null,
-    };
+fn shown(m: Message) -> Value {
+    let body =
+        |t: Option<std::sync::Arc<String>>| t.map_or(Value::Null, |s| Value::from(s.as_str()));
     json!({
         "from_email": m.from_email, "to": m.to, "cc": m.cc, "bcc": m.bcc,
         "from_name": m.from_name,
@@ -81,6 +74,102 @@ fn whole_reports(python: &mut Value, rust: &Value) {
     }
 }
 
+/// Named difference: what is not written as `local@domain` is no sender and no Reply-To. Python takes any word for
+/// either.
+fn no_address_is_no_sender(python: &mut Value, rust: &Value) {
+    let lacking = |v: &Value| {
+        v.as_str()
+            .is_some_and(|s| !s.is_empty() && !cmlr::address::sendable(s))
+    };
+    if rust["error"] == true || python["error"] == true {
+        return;
+    }
+    if lacking(&python["from_email"]) && rust["from_email"] == "" {
+        let was = python["from_email"].take();
+        python["from_email"] = json!("");
+        // Python's `to` for several hidden recipients is the sender.
+        if python["to"] == json!([was]) {
+            python["to"] = json!([""]);
+        }
+    }
+    if lacking(&python["reply_to"]) {
+        python["reply_to"] = rust["reply_to"].clone();
+    }
+}
+
+/// Named difference: what cannot be taken apart goes along as a file, and a line says so, where Python sends a
+/// placeholder or leaves it behind. The line is taken off again, after requiring that a file goes with it; where all of
+/// the message is attached, Python must have placed nothing, and the contents are not compared.
+fn the_line_about_what_is_attached(python: &mut Value, rust: &mut Value) {
+    const ALL: &str = "(this message could not be read and is attached as it arrived)";
+    const PART: &str = "(part of this message could not be read and is attached as a file)";
+    if rust["error"] == true || python["error"] == true {
+        return;
+    }
+    let in_html = |line: &str| format!("<p>{line}</p>");
+    if rust["text"] == ALL || rust["html"] == in_html(ALL) {
+        assert_eq!(
+            rust["attachments"][0]["filename"], "original-message.eml",
+            "{rust}"
+        );
+        assert!(
+            python["html"].is_null()
+                && (python["text"].is_null() || python["text"] == "(no text body)"),
+            "Python reads this one: {python}"
+        );
+        for side in [python, rust] {
+            let side = side.as_object_mut().expect("message");
+            for key in ["text", "html", "attachments", "calendar", "inlines"] {
+                side.remove(key);
+            }
+        }
+        return;
+    }
+    for key in ["text", "html"] {
+        let (line, gap) = match key {
+            "text" => (PART.to_string(), "\r\n\r\n"),
+            _ => (in_html(PART), ""),
+        };
+        let Some(body) = rust[key].as_str().filter(|b| b.ends_with(&line)) else {
+            continue;
+        };
+        let none = json!([]);
+        assert!(
+            ["attachments", "calendar", "inlines"]
+                .iter()
+                .any(|k| rust[*k] != none),
+            "a file is said to be attached and none goes with it: {rust}"
+        );
+        let before = body
+            .strip_suffix(&line)
+            .and_then(|b| b.strip_suffix(gap))
+            .filter(|b| !b.is_empty());
+        match before.map(str::to_string) {
+            Some(before) => rust[key] = json!(before),
+            // The line stands where there was no other text.
+            None => {
+                for side in [&mut *python, &mut *rust] {
+                    side.as_object_mut().expect("message").remove(key);
+                }
+            }
+        }
+    }
+}
+
+/// Named difference: when every recipient is hidden, the Rust program shows nobody. Python makes a single one the `to`,
+/// and puts the sender there for several. The Rust answer is brought to that form.
+fn as_python_shows_the_hidden(got: &mut Value) {
+    if got["error"] == true || got["to"] != json!([]) {
+        return;
+    }
+    if got["bcc"].as_array().is_some_and(|bcc| bcc.len() == 1) {
+        got["to"] = got["bcc"].take();
+        got["bcc"] = json!([]);
+    } else if got["bcc"] != json!([]) {
+        got["to"] = json!([got["from_email"]]);
+    }
+}
+
 fn compare(python: &str, messages: &[Vec<u8>]) {
     let mut child = Command::new(python)
         .arg("-B")
@@ -111,6 +200,9 @@ fn compare(python: &str, messages: &[Vec<u8>]) {
         let mut expected: Value = serde_json::from_str(line).expect("json");
         let mut got = rust(message);
         whole_reports(&mut expected, &got);
+        no_address_is_no_sender(&mut expected, &got);
+        as_python_shows_the_hidden(&mut got);
+        the_line_about_what_is_attached(&mut expected, &mut got);
         // Where the Python program loses content, the Rust program sends it: not the same answer on purpose.
         let lost = expected
             .as_object_mut()
@@ -125,7 +217,8 @@ fn compare(python: &str, messages: &[Vec<u8>]) {
         }
         // The Rust program also sends parts the Python program leaves behind without saying so. Every part Python
         // keeps is kept, and everything else reads the same.
-        if expected["error"] != true && got["error"] != true {
+        // Where all of the message is attached, its contents were compared above and taken out.
+        if expected["error"] != true && got["error"] != true && !got["attachments"].is_null() {
             let mut kept = got["attachments"].as_array().expect("list").clone();
             for part in expected["attachments"].as_array().expect("list") {
                 let at = kept.iter().position(|k| k == part);
@@ -133,9 +226,8 @@ fn compare(python: &str, messages: &[Vec<u8>]) {
                 kept.remove(at.unwrap_or_default());
             }
             more += usize::from(!lost && !kept.is_empty());
-            // A body Python has as bytes, and the sentence that stands for a text sent as a file.
-            let other_body = (lost && !expected["text"].is_string())
-                || got["text"] == "(the text is attached as a file)";
+            // A body Python has as bytes.
+            let other_body = lost && !expected["text"].is_string();
             for side in [&mut expected, &mut got] {
                 let side = side.as_object_mut().expect("message");
                 side.remove("attachments");
@@ -549,9 +641,8 @@ fn generated_messages_read_as_in_python() {
 /// The fault of the Python program: these parts vanish, or the message is deferred until the mail server gives up.
 #[test]
 fn no_part_is_left_behind() {
-    let parse = |raw: &str| {
-        parse_message(raw.as_bytes(), "env@example.org", &["r@example.net".into()]).expect("parsed")
-    };
+    let parse =
+        |raw: &str| parse_message(raw.as_bytes(), "env@example.org", &["r@example.net".into()]);
     let content = |m: &Message| {
         m.attachments
             .iter()
@@ -618,14 +709,11 @@ fn no_part_is_left_behind() {
         let m = parse(&format!("From: a@example.org\r\n{header}\r\n\r\n{body}"));
         assert_eq!(content(&m), one(name, kind, body), "{header}");
         let says = if header.contains("nonsense") {
-            "(the text is attached as a file)"
+            "(part of this message could not be read and is attached as a file)"
         } else {
             "(no text body)"
         };
-        assert!(
-            matches!(&m.text, Some(Text::Str(s)) if s.as_str() == says),
-            "{header}"
-        );
+        assert!(matches!(&m.text, Some(s) if s.as_str() == says), "{header}");
     }
 }
 
@@ -735,7 +823,10 @@ fn an_unknown_charset_is_sent_as_a_file() {
         b"From: a@example.org\r\nContent-Type: text/plain; charset=x-none-such\r\n\r\nwords\r\n";
     let message = rust(raw);
     assert_eq!(attached(&message).len(), 1);
-    assert_eq!(message["text"], "(the text is attached as a file)");
+    assert_eq!(
+        message["text"],
+        "(part of this message could not be read and is attached as a file)"
+    );
 }
 
 /// A sender written oddly is still a sender where Python reads one, and none where it does not.
@@ -754,8 +845,7 @@ fn an_oddly_written_sender_is_read_as_python_reads_it() {
         ("j@example..org", "", ""),
     ] {
         let raw = format!("From: {value}\r\n\r\nbody\r\n");
-        let m = parse_message(raw.as_bytes(), "env@example.org", &["r@example.net".into()])
-            .expect("parsed");
+        let m = parse_message(raw.as_bytes(), "env@example.org", &["r@example.net".into()]);
         assert_eq!((&*m.from_name, &*m.from_email), (name, addr), "{value}");
     }
 }
@@ -767,7 +857,7 @@ fn hidden_recipients_are_not_shown() {
     let shown_to = |headers: &str, rcpts: &[&str]| {
         let raw = format!("From: a@example.org\r\n{headers}\r\nbody\r\n");
         let rcpts: Vec<String> = rcpts.iter().map(|r| r.to_string()).collect();
-        let m = parse_message(raw.as_bytes(), "env@example.org", &rcpts).expect("parsed");
+        let m = parse_message(raw.as_bytes(), "env@example.org", &rcpts);
         [m.to, m.cc, m.bcc].map(|list| list.join(" "))
     };
     let (r, s, t) = ("r@example.net", "s@example.net", "t@example.net");
@@ -788,18 +878,18 @@ fn hidden_recipients_are_not_shown() {
             &[r, s, t],
             [r, "s@example.net t@example.net", ""],
         ),
-        ("", &[r], [r, "", ""]),
+        // With every recipient hidden Python shows one of them, or the sender; better, nobody is shown.
+        ("", &[r], ["", "", r]),
+        ("", &[r, s], ["", "", "r@example.net s@example.net"]),
         (
             "",
-            &[r, s],
-            ["a@example.org", "", "r@example.net s@example.net"],
+            &["A@example.org", r],
+            ["", "", "A@example.org r@example.net"],
         ),
-        // The sender among the hidden ones is named once.
-        ("", &["A@example.org", r], ["a@example.org", "", r]),
         (
             "To: <<<\r\n",
             &[r, s],
-            ["a@example.org", "", "r@example.net s@example.net"],
+            ["", "", "r@example.net s@example.net"],
         ),
     ] {
         assert_eq!(
@@ -857,6 +947,6 @@ fn a_megabyte_of_commas_takes_under_a_second() {
     let started = processor_time();
     let message = parse_message(raw.as_bytes(), "env@example.org", &["r@example.net".into()]);
     let took = processor_time() - started;
-    assert_eq!(message.expect("parsed").to, ["r@example.net"]);
+    assert_eq!(message.bcc, ["r@example.net"]);
     assert!(took.as_millis() < 1000, "{took:?}");
 }

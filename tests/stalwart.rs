@@ -60,9 +60,16 @@ X-Rcpt-To: {to}\r\nContent-Length: {}\r\n\r\n{body}",
         ];
         assert!(answers[0].0.contains(" 200 "), "{which:?}: {answers:?}");
         assert!(answers[1].0.contains(" 550"), "{which:?}: {answers:?}");
-        assert!(answers[2].0.contains(" 200 "), "{which:?}: {answers:?}");
+        // Named difference: the Rust program takes one recipient for each request, and delivers none of several.
+        let last = if which == Which::Rust {
+            assert!(answers[2].0.contains(" 400 "), "{which:?}: {answers:?}");
+            subject.clone()
+        } else {
+            assert!(answers[2].0.contains(" 200 "), "{which:?}: {answers:?}");
+            format!("shared-by-{which:?}")
+        };
         wait_for("the message in the mailbox", || {
-            stalwart.mail().contains(&format!("shared-by-{which:?}"))
+            stalwart.mail().contains(&last)
         });
         let mail = stalwart.mail();
         assert_eq!(mail.matches(&subject).count(), 1, "{which:?}");
@@ -71,20 +78,19 @@ X-Rcpt-To: {to}\r\nContent-Length: {}\r\n\r\n{body}",
             "{which:?}: {mail}"
         );
         assert_eq!(bridge.stop(), 0);
-        // Each delivery has a queue id of its own.
-        outcomes.push(answers.map(|(status, body)| {
-            let words: Vec<&str> = body.split(' ').collect();
-            let kept: Vec<&str> = words
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| i == 0 || words[i - 1] != "id")
-                .map(|(_, word)| *word)
-                .collect();
-            (status, kept.join(" "))
-        }));
+        // Named difference: Python repeats the server's words, the Rust program names the step and the code.
+        let [(_, stored), (_, refused), _] = &answers;
+        if which == Which::Rust {
+            assert_eq!(stored, "delivered: DATA 250 2.0.0\n");
+            assert_eq!(refused, "refused: RCPT 550 5.1.1\n");
+        } else {
+            assert!(stored.contains("DATA 250"), "{stored}");
+            assert!(refused.contains("RCPT 550"), "{refused}");
+        }
+        outcomes.push(answers.map(|(status, _)| status));
     }
     if outcomes.len() == 2 {
-        assert_eq!(outcomes[0], outcomes[1], "Python and Rust differ");
+        assert_eq!(outcomes[0][..2], outcomes[1][..2], "Python and Rust differ");
     }
 }
 
@@ -210,9 +216,17 @@ fn no_recipient_is_shown_a_hidden_one() {
         let replies = client.transaction("a@example.test", envelope, message.as_bytes());
         assert!(replies.last().unwrap().starts_with("250"), "{replies:?}");
     }
-    // Stalwart makes one delivery for each domain.
+    // Stalwart makes one delivery for each domain, and each hidden recipient has a request of their own.
     wait_for("the providers' requests", || {
-        providers.received().len() >= 5
+        let requests = providers.received();
+        cases.iter().all(|(name, _, envelope, _)| {
+            let all: String = requests
+                .iter()
+                .filter(|r| r.body["subject"] == *name)
+                .map(|r| r.body.to_string())
+                .collect();
+            envelope.iter().all(|rcpt| all.contains(rcpt))
+        })
     });
     let requests = providers.received();
     for (name, _, envelope, hidden) in cases {
@@ -280,7 +294,17 @@ fn many_recipients_are_split_and_none_is_lost() {
         let mut got: Vec<String> = providers
             .received()
             .iter()
-            .flat_map(|r| r.body["bcc"].as_array().cloned().unwrap_or_default())
+            // All hidden: each is the one `to` of a request.
+            .flat_map(|r| {
+                assert!(
+                    r.body["cc"].is_null() && r.body["bcc"].is_null(),
+                    "{}",
+                    r.body
+                );
+                let to = r.body["to"].as_array().cloned().unwrap_or_default();
+                assert_eq!(to.len(), 1, "{}", r.body);
+                to
+            })
             .map(|r| r["email"].as_str().unwrap_or_default().to_string())
             .collect();
         got.sort();

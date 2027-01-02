@@ -11,6 +11,10 @@ pub enum Say {
     /// The usual answer of that step.
     Usual,
     Reply(&'static str),
+    /// Exactly these bytes, and the connection ends.
+    Raw(&'static str),
+    /// Lines of a reply that never ends.
+    Endless,
     Close,
     /// Nothing, until the other side gives up.
     Silent,
@@ -101,6 +105,14 @@ fn say(stream: &mut TcpStream, state: &Mutex<State>, step: Step, usual: &str) ->
         Say::Usual => usual.to_string(),
         Say::Reply(line) => line.to_string(),
         Say::Close => return None,
+        Say::Raw(bytes) => {
+            super::write_all(stream, bytes.as_bytes());
+            return None;
+        }
+        Say::Endless => {
+            while std::io::Write::write_all(stream, b"250-more\r\n").is_ok() {}
+            return None;
+        }
         Say::Silent => {
             let mut byte = [0];
             let _ = stream.read(&mut byte);

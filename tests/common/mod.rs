@@ -274,3 +274,21 @@ pub mod outbound;
 pub mod provider;
 pub mod smtp;
 pub mod stalwart;
+
+/// SIGTERM to a program whose output nobody reads; it must end.
+pub fn stop_unread(child: &mut Child) {
+    let id = Pid::from_raw(i32::try_from(child.id()).expect("process id"));
+    kill(id, Signal::SIGTERM).expect("signal");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            assert_eq!(status.code(), Some(0));
+            return;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the bridge did not end");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

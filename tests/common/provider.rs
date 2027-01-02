@@ -27,6 +27,8 @@ pub enum Act {
     /// Accepts, as that provider says so.
     Accept,
     Answer(u16, &'static str),
+    /// This status and body, with these header lines, each ended by CR LF.
+    With(u16, &'static str, &'static str),
     Redirect(u16),
     /// Reads the request and closes.
     CloseAfterRequest,
@@ -48,6 +50,8 @@ pub enum Act {
     LateAnswer(Duration, u16),
     /// Accepts; the headers of the answer and each half of its body come after this long.
     SlowBody(Duration),
+    /// Accepts; the answer comes in ten pieces, each after this long.
+    Trickle(Duration),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +66,8 @@ pub struct Received {
 struct State {
     scripts: HashMap<String, VecDeque<Act>>,
     received: Vec<Received>,
+    /// The Idempotency-Key of each request read, kept apart: only one of the two programs sends it.
+    once: Vec<Option<String>>,
     /// Requests that were read, whether or not an answer could be given.
     unanswered: usize,
 }
@@ -100,12 +106,22 @@ fn tls(names: &[String], authority: &str) -> (Arc<ServerConfig>, String) {
     (Arc::new(config), ca_cert.pem())
 }
 
-fn success(relay: &str) -> (u16, &'static str) {
+/// Status, body and extra header lines as each provider documents an accepted message.
+fn success(relay: &str) -> (u16, &'static str, &'static str) {
     match relay {
-        "smtp2go" => (200, r#"{"data": {"succeeded": 1, "failed": 0}}"#),
-        "postmark" => (200, r#"{"ErrorCode": 0, "Message": "OK"}"#),
-        "mailersend" => (202, ""),
-        _ => (201, r#"{"id": "1"}"#),
+        "brevo" => (201, r#"{"messageId": "<1@relay.test>"}"#, ""),
+        "resend" => (200, r#"{"id": "1"}"#, ""),
+        "mailersend" => (202, "", "x-message-id: 1\r\n"),
+        "smtp2go" => (
+            200,
+            r#"{"data": {"succeeded": 1, "failed": 0, "failures": [], "email_id": "1"}}"#,
+            "",
+        ),
+        _ => (
+            200,
+            r#"{"ErrorCode": 0, "Message": "OK", "MessageID": "1"}"#,
+            "",
+        ),
     }
 }
 
@@ -149,6 +165,10 @@ impl Providers {
 
     pub fn received(&self) -> Vec<Received> {
         self.state.lock().unwrap().received.clone()
+    }
+
+    pub fn keys(&self) -> Vec<Option<String>> {
+        self.state.lock().unwrap().once.clone()
     }
 
     pub fn reset(&self) {
@@ -251,6 +271,12 @@ fn serve(
         .find(|h| h.0 == "content-type")
         .map(|h| h.1.clone())
         .unwrap_or_default();
+    state.lock().unwrap().once.push(
+        headers
+            .iter()
+            .find(|h| h.0 == "idempotency-key")
+            .map(|h| h.1.clone()),
+    );
     record(
         key,
         format!("{line} host={host} type={content_type}"),
@@ -263,8 +289,8 @@ fn serve(
         )
     };
     if let Act::SlowBody(pause) = act {
-        let (status, body) = success(relay);
-        let reply = answer(status, body, "");
+        let (status, body, extra) = success(relay);
+        let reply = answer(status, body, extra);
         let (head, body) = reply.split_at(reply.len() - body.len());
         let (first, second) = body.split_at(body.len() / 2);
         for part in [head, first, second] {
@@ -276,17 +302,30 @@ fn serve(
         let _ = tls.flush();
         return;
     }
+    if let Act::Trickle(pause) = act {
+        let (status, body, extra) = success(relay);
+        let reply = answer(status, body, extra);
+        let (head, body) = reply.split_at(reply.len() - body.len());
+        let _ = tls.write_all(head.as_bytes());
+        for part in body.as_bytes().chunks(body.len().div_ceil(10)) {
+            std::thread::sleep(pause);
+            let _ = tls.write_all(part);
+            let _ = tls.flush();
+        }
+        return;
+    }
     let reply = match act {
         Act::Accept | Act::SlowConnect(_) => {
-            let (status, body) = success(relay);
-            answer(status, body, "")
+            let (status, body, extra) = success(relay);
+            answer(status, body, extra)
         }
         Act::Late(after) | Act::SlowUpload(after) => {
             std::thread::sleep(after);
-            let (status, body) = success(relay);
-            answer(status, body, "")
+            let (status, body, extra) = success(relay);
+            answer(status, body, extra)
         }
         Act::Answer(status, body) => answer(status, body, ""),
+        Act::With(status, body, extra) => answer(status, body, extra),
         Act::LateAnswer(after, status) => {
             std::thread::sleep(after);
             answer(status, "", "")
@@ -306,7 +345,7 @@ fn serve(
             let _ = tls.read(&mut byte);
             return;
         }
-        Act::Unreachable | Act::UntrustedCertificate | Act::SlowBody(_) => return,
+        Act::Unreachable | Act::UntrustedCertificate | Act::SlowBody(_) | Act::Trickle(_) => return,
     };
     let _ = tls.write_all(reply.as_bytes());
     tls.conn.send_close_notify();
