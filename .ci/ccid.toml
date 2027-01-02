@@ -41,3 +41,22 @@ checks = ["all-systems"]
 workflow = "heavy"
 command = ["ccid:run-declared-checks"]
 events = ["manual"]
+
+# The Rust programs: formatting, Clippy with warnings denied and the tests, in the check shell (the TLS library builds
+# with cmake). The comparisons with the Python programs and the real mail server need programs this job does not name.
+[check_shell]
+
+[checks.rust]
+kind = "cargo"
+actions = ["fmt", "clippy", "test"]
+
+[jobs.rust]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["rust"]
+workflow = "rust"
+events = ["push", "pull_request", "manual"]
+command = ["ccid:run-declared-checks"]
+
+[surface]
+keep = { ".forgejo/workflows/release.yml" = "the release, run by hand-pushed version tags; it publishes the binaries and their checksums as release assets", ".ci/release-shell.nix" = "the C compiler the release binaries are built with", ".ci/release-build.sh" = "the build step of a release" }

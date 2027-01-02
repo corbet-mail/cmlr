@@ -1,0 +1,33 @@
+# The release of cmlr, maintained by hand (it is not rendered from .ci/ccid.toml).
+# It runs ONLY when a version tag (vX.Y.Z or vX.Y.Z-pre) is pushed: no run on a push to a branch, a pull request or a
+# schedule. The tag is the deliberate act; compiling happens once, here, when we ship. The job builds the binaries and
+# publishes them and their SHA256SUMS as assets of the tag's Forgejo release; the deploying side (nixmail) takes the release
+# by checksum. Everything it does is in scripts/release.sh; the job token is the only credential it holds.
+name: release
+on:
+  push:
+    tags: ["v*"]
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: linux
+    timeout-minutes: 90
+    env:
+      # the repository may be private: git reads the job token through its environment (never in an argument list)
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: http.extraHeader
+      GIT_CONFIG_VALUE_0: "Authorization: token ${{ github.token }}"
+    steps:
+      - name: Fetch the tagged commit
+        run: |
+          set -euo pipefail
+          git init --quiet .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --quiet --depth 1 origin "${GITHUB_SHA}"
+          git checkout --quiet --detach FETCH_HEAD
+      - name: Build and publish
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: scripts/release.sh

@@ -2,7 +2,7 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "f1e8f4535b964f817c90837d1f1bb2d924522c6b5ec410ef05984757db66df2b",
+  "manifest_sha256": "5bbff3e515d375c276ea9ce7d3a5532458f77c9eab1fd9c4b68cf95135f2c54f",
   "jobs": {
     "heavy": {
       "job": "heavy",
@@ -16,6 +16,24 @@
       ],
       "runs_on": "linux",
       "events": [
+        "manual"
+      ],
+      "archive_inputs": true
+    },
+    "rust": {
+      "job": "rust",
+      "scheduler": "forgejo",
+      "checks": [
+        "rust"
+      ],
+      "workflow": "rust",
+      "command": [
+        "ccid:run-declared-checks"
+      ],
+      "runs_on": "linux",
+      "events": [
+        "push",
+        "pull_request",
         "manual"
       ],
       "archive_inputs": true

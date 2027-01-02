@@ -1,0 +1,48 @@
+[package]
+name = "cmlr"
+version = "0.1.0"
+edition = "2024"
+description = "The two mail glue daemons: an SMTP-to-HTTP-API outbound bridge and an HTTP-to-LMTP inbound bridge"
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
+repository = "https://git.corbet.ch/corbet-mail/cmlr"
+readme = "README.md"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cmlr-outbound-bridge"
+path = "src/outbound/main.rs"
+
+[[bin]]
+name = "cmlr-inbound-bridge"
+path = "src/inbound/main.rs"
+
+[dependencies]
+bytes = "1"
+http-body = "1"
+base64 = "0.22"
+encoding_rs = "0.8"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
+# ring, not aws-lc: the static musl release does not link with aws-lc.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync"] }
+# The system calls the standard library does not offer, without `unsafe` of ours: signals, inotify, the host's names
+# and the local time.
+nix = { version = "0.32", default-features = false, features = ["signal", "poll", "inotify", "hostname", "time"] }
+dns-lookup = "4"
+chrono = { version = "0.4.38", default-features = false, features = ["clock"] }
+
+[dev-dependencies]
+nix = { version = "0.32", default-features = false, features = ["fs"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = true
+strip = true
