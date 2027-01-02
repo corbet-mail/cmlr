@@ -11,7 +11,8 @@ is not, the Rust ones do better on purpose.
 | a provider's 2xx without what its documentation calls success (an id, a count, its error code, each of the right type) | mostly `250` | next provider |
 | a provider refuses or suppresses some recipients | `250` for all, the others are lost | those alone go to the next provider; who was accepted is not sent to again |
 | an answer that reports a failure without saying whose | `250` for all | counts for nobody: twice is better than never |
-| the mail server offers a message again that some recipients already have | sent to everybody | only the rest is asked for, for two days; kept in memory by digest, so a restart forgets it |
+| the mail server offers a message again that some recipients already have | sent to everybody | only the rest is asked for, until two days after the message was last offered; kept in memory by digest, so a restart forgets it |
+| Postmark's `200` "Message accepted, but delivery may be delayed.", which has no `ErrorCode` | `250` | the same: accepted |
 | a hidden recipient | in `bcc` of one request | a request of their own, as its `to` |
 | every recipient hidden | one of them, or the sender, is shown as `to`; the sender gets a copy that is not in the envelope | nobody is shown and nobody else gets it |
 | a message with a Message-ID sent to Resend twice | twice | the same `Idempotency-Key`. Brevo documents its key for batch sends only; none is sent to it |
@@ -26,7 +27,8 @@ the sender after its retries, although the others have the mail.
 
 | Case | Python | Rust |
 |---|---|---|
-| a message that cannot be taken apart: nested deeper than 150, more than 10,000 parts or 100,000 header lines, its multipart not split by the boundary it names, or nothing found in it although it is not empty | `(no text body)`, a part lost, or deferred until the mail server gives up | attached whole as `original-message.eml`, with a line that says so |
+| a message that cannot be taken apart: nested deeper than 150, more than 10,000 parts or 100,000 header lines, its multipart not split by the boundary it names, or nothing found in it although it is not empty | `(no text body)`, a part lost, or deferred until the mail server gives up | attached whole as `original-message.eml`, without its `Bcc` and `Resent-Bcc` lines, and with a line that says so |
+| a message whose text is empty and has no HTML, such as one with a subject alone | no body in the request, which providers refuse: deferred until the mail server gives up | a line break as the text |
 | a part inside that is not split, or a text in a character set nobody knows | lost, or deferred | attached as a file, with a line that says so |
 | parts the reader drops (a file inside rich text, further text parts, an only part that is no readable text) | lost | sent along as files |
 | a delivery report | its first block of fields, still transfer encoded | whole and decoded |

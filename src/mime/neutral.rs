@@ -246,18 +246,56 @@ fn attachments_of<'a, 'r>(msg: &'a Part<'r>) -> Vec<&'a Part<'r>> {
 
 /// A provider refuses an empty body: what a message without any text gets.
 const NO_TEXT: &str = "(no text body)";
+/// What a message whose text is empty gets: every provider's documentation wants something in the body, and a mail with
+/// a subject alone must not bounce.
+const EMPTY_TEXT: &str = "\r\n";
 /// Said in the body whenever a part goes along as a file because it could not be read.
 const PART_UNREAD: &str = "(part of this message could not be read and is attached as a file)";
 /// Said when nothing could be taken apart and the message goes along whole.
 const ALL_UNREAD: &str = "(this message could not be read and is attached as it arrived)";
 
-/// The message exactly as it came in, for what cannot be taken apart: nothing is lost that way.
+/// The message as it came in, for what cannot be taken apart: nothing is lost that way.
 fn original(raw: &[u8]) -> Attachment {
     Attachment {
         filename: "original-message.eml".into(),
         content_type: "message/rfc822".into(),
-        data: Bytes::copy_from_slice(raw),
+        data: without_hidden(raw).into(),
     }
+}
+
+/// The message without the header lines that name hidden recipients: everybody who gets it reads an attached original.
+/// A line ends at any CR or LF, as the reader of the file may take it; the header section ends only at an empty line
+/// that every program takes for one, so that a stray CR does not end the search early.
+fn without_hidden(raw: &[u8]) -> Vec<u8> {
+    let has_lf = raw.contains(&b'\n');
+    let empty_first = raw.starts_with(b"\n") || raw.starts_with(b"\r\n");
+    let end = (!empty_first)
+        .then(|| {
+            (0..raw.len()).find(|&at| match &raw[at..] {
+                [b'\n', b'\n', ..] | [b'\n', b'\r', b'\n', ..] => true,
+                [b'\r', b'\r', ..] => !has_lf,
+                _ => false,
+            })
+        })
+        .map_or(0, |found| found.map_or(raw.len(), |at| at + 1));
+    let (head, body) = raw.split_at(end);
+    let mut out = Vec::with_capacity(raw.len());
+    let mut hidden = false;
+    for line in head.split_inclusive(|b| matches!(b, b'\r' | b'\n')) {
+        // Only a line that is a header of its own ends a hidden one: not a folded line, not the LF of a CRLF, and not
+        // what a stray CR cuts off an address list.
+        if !matches!(line.first(), Some(b' ' | b'\t'))
+            && let Some(colon) = line.iter().position(|&b| b == b':')
+        {
+            let name = line[..colon].trim_ascii_end();
+            hidden = name.eq_ignore_ascii_case(b"bcc") || name.eq_ignore_ascii_case(b"resent-bcc");
+        }
+        if !hidden {
+            out.extend_from_slice(line);
+        }
+    }
+    out.extend_from_slice(body);
+    out
 }
 
 /// A multipart that was not split: without a boundary, or with one that never comes.
@@ -575,8 +613,9 @@ pub fn parse_message(raw: &[u8], mail_from: &str, rcpt_tos: &[String]) -> Messag
         say(&mut text, &mut html, ALL_UNREAD);
     } else if part_unread {
         say(&mut text, &mut html, PART_UNREAD);
-    } else if !as_written && empty(&text) && empty(&html) {
-        text = Some(Arc::new(NO_TEXT.into()));
+    } else if empty(&text) && empty(&html) {
+        let stands_for_it = if as_written { EMPTY_TEXT } else { NO_TEXT };
+        text = Some(Arc::new(stands_for_it.into()));
     }
 
     let mut seen = HashSet::new();

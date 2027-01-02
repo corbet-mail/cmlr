@@ -104,6 +104,22 @@ fn a_recipient_postmark_will_not_deliver_to_goes_on() {
     assert_eq!(asked(&requests)[1..], [call("resend", &["c@example.net"])]);
 }
 
+/// 1: this answer has no ErrorCode and means the message is taken: nobody else is asked for it.
+#[test]
+fn a_message_postmark_will_deliver_late_is_accepted() {
+    const LATE: &str =
+        r#"{"MessageID": "1", "Message": "Message accepted, but delivery may be delayed."}"#;
+    let message = b"From: a@example.org\r\nTo: b@example.net\r\n\r\ntext\r\n";
+    let (reply, requests) = once(
+        "postmark,resend",
+        &[("postmark", &[Act::Answer(200, LATE)])],
+        &["b@example.net"],
+        message,
+    );
+    assert!(reply.starts_with("250"), "{reply}");
+    assert_eq!(asked(&requests), [call("postmark", &["b@example.net"])]);
+}
+
 /// 1: a failure that does not say who failed means nobody counts: the visible ones stay together.
 #[test]
 fn a_failure_that_names_nobody_counts_for_nobody() {
@@ -198,6 +214,24 @@ fn only_a_documented_success_counts() {
             "",
         ),
         ("postmark", 200, r#"{"ErrorCode": 0, "Message": "OK"}"#, ""),
+        (
+            "postmark",
+            200,
+            r#"{"Message": "Message accepted, but delivery may be delayed."}"#,
+            "",
+        ),
+        (
+            "postmark",
+            200,
+            r#"{"ErrorCode": 406, "Message": "Message accepted, but delivery may be delayed.", "MessageID": "1"}"#,
+            "",
+        ),
+        (
+            "postmark",
+            200,
+            r#"{"Message": "OK", "MessageID": "1"}"#,
+            "",
+        ),
         (
             "postmark",
             200,

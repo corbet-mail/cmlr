@@ -197,8 +197,8 @@ fn what_would_expand_is_bounded() {
 #[test]
 fn an_empty_text_in_an_unknown_charset_claims_no_file() {
     let m = one("Content-Type: text/plain; charset=x-none-such\r\n\r\n");
-    // Sent as it is written, empty.
-    assert_eq!(text(&m), "");
+    // Sent as empty as a provider takes it.
+    assert_eq!(text(&m), "\r\n");
     assert!(m.attachments.is_empty());
     let m = one(
         "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nhi\r\n--b\r\nContent-Type: text/plain; charset=x-none-such\r\n\r\n--b--\r\n",

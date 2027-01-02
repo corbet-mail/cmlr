@@ -426,10 +426,17 @@ fn refused(
                 && text(&data["email_id"]))
             .then(Vec::new)
         }
-        // "OK", or a sentence that names who it will not deliver to.
+        // "OK", or a sentence that names who it will not deliver to. One sentence comes without an ErrorCode: the
+        // message is taken, and asking another provider would send it twice.
         Relay::Postmark => {
-            if status != 200 || json["ErrorCode"].as_i64() != Some(0) || !text(&json["MessageID"]) {
+            let delayed = json["ErrorCode"].is_null()
+                && json["Message"] == "Message accepted, but delivery may be delayed.";
+            let code = json["ErrorCode"].as_i64() == Some(0);
+            if status != 200 || !(code || delayed) || !text(&json["MessageID"]) {
                 return None;
+            }
+            if delayed {
+                return Some(Vec::new());
             }
             let message = match &json["Message"] {
                 Value::Null => return Some(Vec::new()),

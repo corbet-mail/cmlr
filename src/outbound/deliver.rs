@@ -31,7 +31,7 @@ fn id(mail_from: &str, content: &[u8]) -> Id {
     id
 }
 
-/// How long a recipient accepted is remembered for a message that was not answered 250.
+/// How long a recipient accepted is remembered after the message was last offered, if it is not answered 250.
 const KEEP: Duration = Duration::from_secs(2 * 24 * 3600);
 /// Past this many messages nothing more is noted: they would be sent whole again.
 const MESSAGES: usize = 10_000;
@@ -52,10 +52,15 @@ impl Delivered {
         held
     }
 
+    /// Asked each time the message is offered: the server offers it for longer than `KEEP`, and what is counted from
+    /// the first offer would run out under its retries and send to everybody again.
     fn accepted(&self, id: &Id) -> HashSet<String> {
         self.held()
-            .get(id)
-            .map(|(_, rcpts)| rcpts.clone())
+            .get_mut(id)
+            .map(|(since, rcpts)| {
+                *since = Instant::now();
+                rcpts.clone()
+            })
             .unwrap_or_default()
     }
 
@@ -264,4 +269,26 @@ pub async fn deliver(
         &format!("all relays failed; deferring. last={last}"),
     );
     ("451 4.4.0 all relays failed, will retry".into(), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn accepted_is_remembered_from_the_last_offer() {
+        let delivered = Delivered::default();
+        let one = HashSet::from(["b@example.net".to_string()]);
+        delivered.add(&[1; 32], &["b@example.net".to_string()]);
+        // Offered every day and a half, for far longer than it is kept.
+        for _ in 0..4 {
+            tokio::time::advance(KEEP * 3 / 4).await;
+            assert_eq!(delivered.accepted(&[1; 32]), one);
+        }
+        // Another message's offer does not keep this one.
+        tokio::time::advance(KEEP * 3 / 4).await;
+        assert!(delivered.accepted(&[2; 32]).is_empty());
+        tokio::time::advance(KEEP / 4).await;
+        assert!(delivered.accepted(&[1; 32]).is_empty());
+    }
 }

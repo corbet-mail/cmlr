@@ -170,6 +170,18 @@ fn as_python_shows_the_hidden(got: &mut Value) {
     }
 }
 
+/// Named difference: a message whose text is empty goes with a line break for a text, since a provider refuses one
+/// without; Python sends it no body at all.
+fn an_empty_text_is_a_line_break(python: &Value, rust: &mut Value) {
+    if python["error"] != true
+        && python["text"].is_null()
+        && python["html"].is_null()
+        && rust["text"] == "\r\n"
+    {
+        rust["text"] = Value::Null;
+    }
+}
+
 fn compare(python: &str, messages: &[Vec<u8>]) {
     let mut child = Command::new(python)
         .arg("-B")
@@ -202,6 +214,7 @@ fn compare(python: &str, messages: &[Vec<u8>]) {
         whole_reports(&mut expected, &got);
         no_address_is_no_sender(&mut expected, &got);
         as_python_shows_the_hidden(&mut got);
+        an_empty_text_is_a_line_break(&expected, &mut got);
         the_line_about_what_is_attached(&mut expected, &mut got);
         // Where the Python program loses content, the Rust program sends it: not the same answer on purpose.
         let lost = expected
@@ -949,4 +962,63 @@ fn a_megabyte_of_commas_takes_under_a_second() {
     let took = processor_time() - started;
     assert_eq!(message.bcc, ["r@example.net"]);
     assert!(took.as_millis() < 1000, "{took:?}");
+}
+
+/// An attached original does not tell the recipients who else got the message.
+#[test]
+fn an_attached_original_names_no_hidden_recipient() {
+    // Not split by the boundary it names, so it goes along whole.
+    let head = "From: a@example.org\r\nTo: b@example.net\r\nCc: c@example.net\r\n";
+    let rest = "X-Bcc: kept\r\nContent-Type: multipart/mixed; boundary=gone\r\n";
+    let body = "\r\nBcc: in the text\r\nwords\r\n";
+    let hidden = "Bcc: h1@example.net,\r\n h2@example.net\r\nresent-BCC : h3@example.net\r\n\th4@example.net\r\n";
+    let stray = "BCC: h5@example.net,\rh6@example.net\r\n";
+    // Behind Content-Type: a line the parser takes for no header ends the headers for it, not for the file.
+    for (before, end) in [
+        (format!("{head}{rest}{hidden}{stray}"), "\r\n"),
+        (format!("{head}{rest}{stray}{hidden}"), "\n"),
+        // A stray CR that looks like an empty line ends nothing.
+        (format!("{head}{rest}X-Note: x\r\r\n{hidden}"), "\r\n"),
+    ] {
+        let message = format!("{before}{body}").replace("\r\n", end);
+        let m = parse_message(
+            message.as_bytes(),
+            "a@example.org",
+            &["b@example.net".into()],
+        );
+        let [whole] = &m.attachments[..] else {
+            panic!("{:?}", m.text);
+        };
+        let stored = String::from_utf8_lossy(&whole.data).into_owned();
+        let expected = message
+            .replace(&hidden.replace("\r\n", end), "")
+            .replace(&stray.replace("\r\n", end), "");
+        assert_eq!(stored, expected);
+        assert!(!stored.contains("@example.net,"), "{stored:?}");
+    }
+    // Lines that end at a bare CR throughout.
+    let message = format!("{head}{rest}{hidden}{body}").replace("\r\n", "\r");
+    let m = parse_message(
+        message.as_bytes(),
+        "a@example.org",
+        &["b@example.net".into()],
+    );
+    let stored = String::from_utf8_lossy(&m.attachments[0].data).into_owned();
+    assert_eq!(stored, message.replace(&hidden.replace("\r\n", "\r"), ""));
+}
+
+/// A mail with a subject and nothing else is an ordinary one and has to be taken by a provider.
+#[test]
+fn an_empty_body_is_sent_as_a_line_break() {
+    for header in ["", "Content-Type: text/html\r\n"] {
+        let message = format!("From: a@example.org\r\nSubject: only this\r\n{header}\r\n");
+        let m = parse_message(
+            message.as_bytes(),
+            "a@example.org",
+            &["b@example.net".into()],
+        );
+        let text = m.text.as_ref().map(|t| t.as_str());
+        assert_eq!((text, &m.html), (Some("\r\n"), &None), "{header}");
+        assert!(m.attachments.is_empty());
+    }
 }
